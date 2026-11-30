@@ -14,7 +14,7 @@ test("Honcho v3 adapter exposes private memory only to main and isolates side hi
   let sanitized = "";
   let extractionQuery = "";
   let malicious = false;
-  const sideCalls: Array<{ peer: string; sessions: string[]; query: string }> = [];
+  const sideCalls: Array<{ observer: string; observed: string; session: string; request: string }> = [];
   const honchoServer = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     async fetch(request) {
@@ -50,10 +50,11 @@ test("Honcho v3 adapter exposes private memory only to main and isolates side hi
         if (!sanitized) extractionQuery = body.query;
         return Response.json({ content: JSON.stringify(profile) });
       }
-      const side = path.match(/\/peers\/(profile-[^/]+)\/chat$/);
-      if (side) {
-        sideCalls.push({ peer: side[1], sessions: body.filters?.session_id, query: body.query });
-        return Response.json({ content: malicious ? JSON.stringify({ ...profile, detail: privateFact }) : sanitized });
+      if (path.endsWith("/conclusions/list")) {
+        const { observer_id: observer, observed_id: observed, session_id: session } = body.filters;
+        sideCalls.push({ observer, observed, session, request: JSON.stringify(body) });
+        const content = malicious ? JSON.stringify({ ...profile, detail: privateFact }) : sanitized;
+        return Response.json({ items: content ? [{ content }] : [], page: 1, size: 1, pages: 1, total: Number(Boolean(content)) });
       }
       return new Response(null, { status: 404 });
     },
@@ -95,10 +96,11 @@ test("Honcho v3 adapter exposes private memory only to main and isolates side hi
     expect(sideBPrompt).not.toContain(unsafeSide);
     expect(sideCPrompt).not.toContain("bullets");
     expect(sideCalls).toHaveLength(3);
-    for (const { peer, sessions, query } of sideCalls) {
-      expect(peer).toStartWith("profile-");
-      expect(sessions).toEqual([peer.replace(/^profile-/, "public-profile-")]);
-      expect(query).not.toContain(privateFact);
+    for (const { observer, observed, session, request } of sideCalls) {
+      expect(observer).toStartWith("profile-");
+      expect(observed).toBe(observer);
+      expect(session).toBe(observer.replace(/^profile-/, "public-profile-"));
+      expect(request).not.toContain(privateFact);
     }
 
     await memory.flush(session, []);

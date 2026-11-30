@@ -4,7 +4,7 @@ const url = (...protocols: string[]) =>
   z.url().refine((value) => protocols.includes(new URL(value).protocol));
 
 const databaseUrl = url("postgres:", "postgresql:");
-const model = z.string().regex(/^(openai|anthropic|compatible):\S+$/);
+const model = z.string().regex(/^(openai|anthropic|compatible|ark):\S+$/);
 const integer = (min: number, max: number) => z.coerce.number().int().min(min).max(max);
 
 export const readDatabaseUrl = () => databaseUrl.parse(process.env.DATABASE_URL);
@@ -19,6 +19,8 @@ const core = z.object({
 }).refine((env) => Boolean(env.LANGFUSE_PUBLIC_KEY) === Boolean(env.LANGFUSE_SECRET_KEY),
   "Set both Langfuse keys");
 
+const optionalSecret = z.preprocess((value) => value === "" ? undefined : value, z.string().min(1).optional());
+
 const gateway = z.object({
   PORT: integer(1, 65535).default(3000),
   HOST: z.string().min(1).default("127.0.0.1"),
@@ -26,9 +28,11 @@ const gateway = z.object({
   LLM_PRIMARY_MODEL: model,
   LLM_FALLBACK_MODEL: model,
   LLM_SUMMARY_MODEL: model.optional(),
-  OPENAI_API_KEY: z.string().min(1).optional(),
-  ANTHROPIC_API_KEY: z.string().min(1).optional(),
-  OPENAI_COMPATIBLE_API_KEY: z.string().min(1).optional(),
+  OPENAI_API_KEY: optionalSecret,
+  ANTHROPIC_API_KEY: optionalSecret,
+  OPENAI_COMPATIBLE_API_KEY: optionalSecret,
+  ARK_API_KEY: optionalSecret,
+  ARK_BASE_URL: url("http:", "https:").default("https://ark.cn-beijing.volces.com/api/v3"),
   OPENAI_COMPATIBLE_BASE_URL: url("http:", "https:").optional(),
   HONCHO_WORKSPACE_ID: z.string().regex(/^[a-zA-Z0-9_-]+$/),
   HONCHO_API_KEY: z.string().min(1),
@@ -40,6 +44,7 @@ const gateway = z.object({
     openai: ["OPENAI_API_KEY"],
     anthropic: ["ANTHROPIC_API_KEY"],
     compatible: ["OPENAI_COMPATIBLE_API_KEY", "OPENAI_COMPATIBLE_BASE_URL"],
+    ark: ["ARK_API_KEY"],
   } as const;
   for (const selected of new Set([env.LLM_PRIMARY_MODEL, env.LLM_FALLBACK_MODEL, env.LLM_SUMMARY_MODEL])) {
     if (!selected) continue;
@@ -54,6 +59,6 @@ const gateway = z.object({
 });
 
 export const readCoreEnv = () => core.parse(process.env);
-export const readGatewayEnv = () => ({ ...readCoreEnv(), ...gateway.parse(process.env) });
+export const readGatewayEnv = () => ({ ...readCoreEnv(), ...gateway.parse({ ...process.env, ARK_API_KEY: process.env.ARK_API_KEY || process.env.API_KEY }) });
 export type GatewayEnv = ReturnType<typeof readGatewayEnv>;
 export type CoreEnv = ReturnType<typeof readCoreEnv>;

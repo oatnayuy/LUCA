@@ -1,7 +1,7 @@
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { createOpenAI } from "@ai-sdk/openai";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
-import { wrapLanguageModel } from "ai";
+import { APICallError, wrapLanguageModel } from "ai";
 import type { LanguageModel } from "ai";
 import { startObservation } from "@langfuse/tracing";
 import type { GatewayEnv } from "../config/env";
@@ -18,6 +18,12 @@ export function createModels(env: GatewayEnv) {
     const name = spec.slice(colon + 1);
     switch (spec.slice(0, colon)) {
       case "openai": return createOpenAI({ apiKey: env.OPENAI_API_KEY }).chat(name);
+      case "ark": return createOpenAICompatible({
+        name: "ark", baseURL: env.ARK_BASE_URL, apiKey: env.ARK_API_KEY,
+        includeUsage: true,
+        supportsStructuredOutputs: true,
+        transformRequestBody: (body) => ({ ...body, thinking: { type: "disabled" } }),
+      }).chatModel(name);
       case "anthropic": return createAnthropic({ apiKey: env.ANTHROPIC_API_KEY })(name);
       default: return createOpenAICompatible({
         name: "compatible", baseURL: env.OPENAI_COMPATIBLE_BASE_URL!, apiKey: env.OPENAI_COMPATIBLE_API_KEY,
@@ -54,10 +60,16 @@ export function measureSummary(model: ModelV4, metadata: TraceMetadata, parentSp
 }
 
 function usageDetails(usage: Extract<StreamPart, { type: "finish" }>["usage"]) {
+  const input = usage.inputTokens.total ?? 0;
+  const output = usage.outputTokens.total ?? 0;
+  const cacheRead = usage.inputTokens.cacheRead ?? 0;
+  const cacheWrite = usage.inputTokens.cacheWrite ?? 0;
   return {
-    input: usage.inputTokens.total ?? 0,
-    output: usage.outputTokens.total ?? 0,
-    cache_read_input_tokens: usage.inputTokens.cacheRead ?? 0,
+    input: Math.max(0, input - cacheRead - cacheWrite),
+    output,
+    total: input + output,
+    cache_read_input_tokens: cacheRead,
+    cache_creation_input_tokens: cacheWrite,
   };
 }
 
@@ -91,7 +103,10 @@ export function routeStream(
             span.end();
           };
           try {
-            const attempt = model.doStream({ ...params, abortSignal: signal });
+            const providerOptions = model.provider.startsWith("ark.") && metadata.sessionId
+              ? { ...params.providerOptions, ark: { ...params.providerOptions?.ark, prompt_cache_key: metadata.sessionId } }
+              : params.providerOptions;
+            const attempt = model.doStream({ ...params, providerOptions, abortSignal: signal });
             const response = await untilAborted(attempt, signal);
             reader = response.stream.getReader();
             const source = reader;
@@ -160,7 +175,8 @@ export function routeStream(
         } catch (error) {
           if (params.abortSignal?.aborted) throw error;
           usingFallback = true;
-          console.info("llm_fallback", { ...metadata, step: stepNumber });
+          console.info("llm_fallback", { ...metadata, step: stepNumber,
+            status: APICallError.isInstance(error) ? error.statusCode : undefined });
           return start(fallback);
         }
       },

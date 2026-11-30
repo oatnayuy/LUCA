@@ -10,6 +10,7 @@ export async function orchestrate(
   sessionId: string,
   signal: AbortSignal,
   delta: (text: string) => Promise<void>,
+  persistToolStep?: (rows: NewMessage[]) => Promise<void>,
 ): Promise<NewMessage[]> {
   const rows: NewMessage[] = [];
   let finished = false;
@@ -24,6 +25,7 @@ export async function orchestrate(
     prepareStep: ({ stepNumber }) => stepNumber >= 2 ? { activeTools: [], toolChoice: "none" } : undefined,
     providerOptions: {
       openai: { parallelToolCalls: false },
+      ark: { parallelToolCalls: false },
       anthropic: { disableParallelToolUse: true, cacheControl: { type: "ephemeral" } },
     },
     toolCallConcurrency: 1,
@@ -32,28 +34,29 @@ export async function orchestrate(
     timeout: { totalMs: 45_000, chunkMs: 12_000 },
     maxOutputTokens: 2048,
     onError: () => {},
-    onEnd({ steps }) {
-      for (const step of steps) {
-        const results = new Map<string, unknown>(step.toolResults.map((part) => [
-          part.toolCallId, { type: "json", value: part.output ?? null },
-        ]));
-        for (const part of step.content) {
-          if (part.type === "tool-error") results.set(part.toolCallId, { type: "error-text", value: "Tool could not complete" });
-        }
-        const paired = step.toolCalls.filter(({ toolCallId }) => results.has(toolCallId));
-        const status = "done" as const;
-        if (step.text || paired.length) rows.push({
-          sessionId, role: "assistant", status, content: step.text || null,
-          toolCalls: paired.length
-            ? paired.map(({ toolCallId, toolName, input }) => ({ toolCallId, toolName, input }))
-            : null,
-        });
-        for (const { toolCallId, toolName } of paired) rows.push({
-          sessionId, role: "tool", status, toolCallId, toolName, content: JSON.stringify(results.get(toolCallId)),
-        });
+    async onStepEnd(step) {
+      const stepRows: NewMessage[] = [];
+      const results = new Map<string, unknown>(step.toolResults.map((part) => [
+        part.toolCallId, { type: "json", value: part.output ?? null },
+      ]));
+      for (const part of step.content) {
+        if (part.type === "tool-error") results.set(part.toolCallId, { type: "error-text", value: "Tool could not complete" });
       }
-      finished = true;
+      const paired = step.toolCalls.filter(({ toolCallId }) => results.has(toolCallId));
+      const status = "done" as const;
+      if (step.text || paired.length) stepRows.push({
+        sessionId, role: "assistant", status, content: step.text || null,
+        toolCalls: paired.length
+          ? paired.map(({ toolCallId, toolName, input }) => ({ toolCallId, toolName, input }))
+          : null,
+      });
+      for (const { toolCallId, toolName } of paired) stepRows.push({
+        sessionId, role: "tool", status, toolCallId, toolName, content: JSON.stringify(results.get(toolCallId)),
+      });
+      if (stepRows.some(({ role }) => role === "tool")) await persistToolStep?.(stepRows);
+      rows.push(...stepRows);
     },
+    onEnd() { finished = true; },
   });
 
   let complete = false;

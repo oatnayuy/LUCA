@@ -1,5 +1,5 @@
 import { startObservation } from "@langfuse/tracing";
-import { and, eq, gt } from "drizzle-orm";
+import { and, asc, eq, gt, isNull, isNotNull } from "drizzle-orm";
 import type Redis from "ioredis";
 import { appendUserMessage, assemble } from "../context/assembler";
 import { compact } from "../context/compactor";
@@ -41,8 +41,8 @@ export function createGenerator(options: {
     let snapshot = bootstraps.get(session.id);
     if (!snapshot) {
       snapshot = untilAborted(memory.getSnapshot(session.userId, session.scopeType), AbortSignal.timeout(1600))
-        .catch(() => {
-          console.error("honcho_snapshot_unavailable", { sessionId: session.id });
+        .catch((error) => {
+          console.error("honcho_snapshot_unavailable", { sessionId: session.id, error: error?.name });
           return "";
         });
       bootstraps.set(session.id, snapshot);
@@ -68,15 +68,26 @@ export function createGenerator(options: {
       });
     }
 
-    async function storeReply(rows: NewMessage[], estimatedTokens: number) {
+    async function storeReply(reply: NewMessage[] | string, estimatedTokens: number) {
       return write(async (tx) => {
         const [user] = await tx.select({ seq: messages.seq }).from(messages).where(eq(messages.id, job.id));
         if (!user) throw new Error("Missing conversation input");
-        // A process can exit after committing a reply but before writing the terminal SSE event.
-        const [existing] = await tx.select({ status: messages.status }).from(messages).where(and(
-          eq(messages.sessionId, job.sessionId), eq(messages.role, "assistant"), gt(messages.seq, user.seq),
-        )).limit(1);
+        const assistants = and(eq(messages.sessionId, job.sessionId),
+          eq(messages.role, "assistant"), gt(messages.seq, user.seq));
+        // The reply may already be committed if the process exited before the terminal SSE event.
+        const [existing] = await tx.select({ status: messages.status }).from(messages)
+          .where(and(assistants, isNull(messages.toolCalls))).limit(1);
         if (existing) return existing.status;
+        let rows: NewMessage[];
+        if (typeof reply === "string") {
+          const toolSteps = await tx.select({ content: messages.content }).from(messages)
+            .where(and(assistants, isNotNull(messages.toolCalls))).orderBy(asc(messages.seq));
+          const completedText = toolSteps.map(({ content }) => content ?? "").join("");
+          const partial = reply.startsWith(completedText) ? reply.slice(completedText.length) : reply;
+          rows = partial ? [{ sessionId: job.sessionId, role: "assistant", content: partial, status: "interrupted" }] : [];
+        } else {
+          rows = reply;
+        }
         if (rows.length) await tx.insert(messages).values(rows);
         await tx.update(sessions).set({ updatedAt: new Date(), lastEstimatedTokens: estimatedTokens }).where(condition);
         return rows[0]?.status;
@@ -109,10 +120,7 @@ export function createGenerator(options: {
 
       if (job.recovering) {
         emitted = await recoveredText(options.redis, options.prefix, job.id);
-        const rows: NewMessage[] = emitted
-          ? [{ sessionId: session.id, role: "assistant", content: emitted, status: "interrupted" }]
-          : [];
-        status = await storeReply(rows, estimatedTokens) ?? "interrupted";
+        status = await storeReply(emitted, estimatedTokens) ?? "interrupted";
         return status;
       }
 
@@ -132,14 +140,15 @@ export function createGenerator(options: {
             threshold: options.threshold, keepRecentTokens: options.keepRecentTokens,
             summarize: options.summarize(metadata, parent), memory, assertOwner: job.assertOwner,
           }, signal), signal);
-        } catch {
-          console.error("compaction_failed", metadata);
+        } catch (error) {
+          console.error("compaction_failed", { ...metadata, error: error instanceof Error ? error.name : "unknown" });
         }
         if (session !== current) context = await assemble(db, session, tools);
         estimatedTokens = context.estimatedTokens;
       }
 
       job.signal.throwIfAborted();
+      let persistedRows = 0;
       const rows = await orchestrate(routeStream(options.models.primary, options.models.fallback, metadata, { parentSpanContext: parent }),
         context, session.id, job.signal, async (text) => {
           const allowed = await untilAborted(Promise.resolve(options.guardrails.output(text, emitted)), job.signal);
@@ -147,19 +156,20 @@ export function createGenerator(options: {
           job.signal.throwIfAborted();
           await job.delta(text);
           emitted += text;
+        }, async (stepRows) => {
+          await write(async (tx) => { await tx.insert(messages).values(stepRows); });
+          persistedRows += stepRows.length;
         });
-      if (!rows.length) throw new Error("Model returned an empty reply");
+      const reply = rows.slice(persistedRows);
+      if (!reply.length) throw new Error("Model returned an empty reply");
       job.signal.throwIfAborted();
-      await storeReply(rows, estimatedTokens);
+      await storeReply(reply, estimatedTokens);
       status = "done";
       return status;
     } catch {
       if (!storedInput) throw new Error("Turn could not be stored");
       emitted = await recoveredText(options.redis, options.prefix, job.id);
-      const rows: NewMessage[] = emitted
-        ? [{ sessionId: job.sessionId, role: "assistant", content: emitted, status: "interrupted" }]
-        : [];
-      const stored = await storeReply(rows, estimatedTokens);
+      const stored = await storeReply(emitted, estimatedTokens);
       if (stored === "done") {
         status = stored;
         return status;

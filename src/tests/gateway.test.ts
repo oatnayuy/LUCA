@@ -160,3 +160,43 @@ test("an expired generation lease preserves buffered text without replaying the 
     await fixture.close();
   }
 }, 8000);
+
+test("a finished dispatch pair is committed before the next model step can be interrupted", async () => {
+  const model = new MockLanguageModelV4({
+    doStream: [
+      modelStream(call("dispatch_async_task", {
+        taskType: "mock_slow_research", title: "Durable test", payload: {},
+      }, "durable-call"), finish("tool-calls")),
+      modelStream(
+        { type: "text-start", id: "partial" },
+        { type: "text-delta", id: "partial", delta: "partial reply" },
+        5000, { type: "text-end", id: "partial" }, finish(),
+      ),
+      reply("next turn"),
+    ],
+  });
+  const fixture = await gatewayFixture(model);
+  try {
+    const first = sse(await fixture.post("/chat/stream", { scope: main, text: "Dispatch" }));
+    const { data: batch } = await first.next("ready");
+    await first.next("delta");
+    const before = await fixture.rows(batch.sessionId);
+    expect(before.map(({ role, status }) => [role, status])).toEqual([
+      ["user", "done"], ["assistant", "done"], ["tool", "done"],
+    ]);
+
+    const second = sse(await fixture.post("/chat/stream", { scope: main, text: "Interrupt" }));
+    await first.next("interrupted");
+    await first.close();
+    await second.next("done");
+    await second.close();
+
+    const rows = await fixture.rows(batch.sessionId);
+    expect(rows[1].toolCalls?.[0].toolCallId).toBe("durable-call");
+    expect(rows[2].toolCallId).toBe("durable-call");
+    expect(rows[3]).toMatchObject({ role: "assistant", status: "interrupted", content: "partial reply", toolCalls: null });
+    expect(rows.filter(({ role }) => role === "tool")).toHaveLength(1);
+  } finally {
+    await fixture.close();
+  }
+}, 8000);

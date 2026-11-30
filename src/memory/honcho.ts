@@ -54,7 +54,7 @@ export function createHonchoMemory(options: ConstructorParameters<typeof Honcho>
       const recent = history.filter(({ role }) => role === "user").at(-1)?.content;
       const profile = parseProfile(await user.chat(
         recent ? `${profileQuery}\nRecent user message: ${untrusted(recent.slice(0, 3000))}` : profileQuery,
-        { responseFormat: profileFormat },
+        { responseFormat: profileFormat, reasoningLevel: "minimal" },
       ));
       if (profile && Object.values(profile).some((value) => value !== "unspecified")) {
         const peer = await honcho.peer(profilePeer(scope.userId), { configuration: { observeMe: false } });
@@ -68,10 +68,8 @@ export function createHonchoMemory(options: ConstructorParameters<typeof Honcho>
     async getSnapshot(userId, scopeType) {
       if (scopeType === "side") {
         const peer = await honcho.peer(profilePeer(userId));
-        const profile = parseProfile(await peer.chat(profileQuery, {
-          responseFormat: profileFormat,
-          sessions: [profileSession(userId)],
-        }));
+        const { items: [latest] } = await peer.conclusions.list({ session: profileSession(userId), size: 1 });
+        const profile = parseProfile(latest?.content ?? null);
         return profile && Object.values(profile).some((value) => value !== "unspecified")
           ? JSON.stringify(profile) : "";
       }

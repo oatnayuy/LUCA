@@ -1,0 +1,59 @@
+import { z } from "zod";
+
+const url = (...protocols: string[]) =>
+  z.url().refine((value) => protocols.includes(new URL(value).protocol));
+
+const databaseUrl = url("postgres:", "postgresql:");
+const model = z.string().regex(/^(openai|anthropic|compatible):\S+$/);
+const integer = (min: number, max: number) => z.coerce.number().int().min(min).max(max);
+
+export const readDatabaseUrl = () => databaseUrl.parse(process.env.DATABASE_URL);
+
+const core = z.object({
+  DATABASE_URL: databaseUrl,
+  REDIS_URL: url("redis:", "rediss:"),
+  REDIS_PREFIX: z.string().regex(/^[a-zA-Z0-9_-]+$/).default("lucabot"),
+  LANGFUSE_BASE_URL: url("http:", "https:").default("https://cloud.langfuse.com"),
+  LANGFUSE_PUBLIC_KEY: z.string().min(1).optional(),
+  LANGFUSE_SECRET_KEY: z.string().min(1).optional(),
+}).refine((env) => Boolean(env.LANGFUSE_PUBLIC_KEY) === Boolean(env.LANGFUSE_SECRET_KEY),
+  "Set both Langfuse keys");
+
+const gateway = z.object({
+  PORT: integer(1, 65535).default(3000),
+  HOST: z.string().min(1).default("127.0.0.1"),
+  AUTH_SECRET: z.string().min(32),
+  LLM_PRIMARY_MODEL: model,
+  LLM_FALLBACK_MODEL: model,
+  LLM_SUMMARY_MODEL: model.optional(),
+  OPENAI_API_KEY: z.string().min(1).optional(),
+  ANTHROPIC_API_KEY: z.string().min(1).optional(),
+  OPENAI_COMPATIBLE_API_KEY: z.string().min(1).optional(),
+  OPENAI_COMPATIBLE_BASE_URL: url("http:", "https:").optional(),
+  HONCHO_WORKSPACE_ID: z.string().regex(/^[a-zA-Z0-9_-]+$/),
+  HONCHO_API_KEY: z.string().min(1),
+  HONCHO_BASE_URL: url("http:", "https:").optional(),
+  CONTEXT_THRESHOLD_TOKENS: integer(1000, 2_000_000).default(80_000),
+  KEEP_RECENT_TOKENS: integer(1, 2_000_000).default(20_000),
+}).superRefine((env, ctx) => {
+  const required = {
+    openai: ["OPENAI_API_KEY"],
+    anthropic: ["ANTHROPIC_API_KEY"],
+    compatible: ["OPENAI_COMPATIBLE_API_KEY", "OPENAI_COMPATIBLE_BASE_URL"],
+  } as const;
+  for (const selected of new Set([env.LLM_PRIMARY_MODEL, env.LLM_FALLBACK_MODEL, env.LLM_SUMMARY_MODEL])) {
+    if (!selected) continue;
+    const provider = selected.split(":")[0] as keyof typeof required;
+    for (const key of required[provider]) {
+      if (!env[key]) ctx.addIssue({ code: "custom", path: [key], message: `Required for ${provider}` });
+    }
+  }
+  if (env.KEEP_RECENT_TOKENS >= env.CONTEXT_THRESHOLD_TOKENS) {
+    ctx.addIssue({ code: "custom", path: ["KEEP_RECENT_TOKENS"], message: "Must be below the compaction threshold" });
+  }
+});
+
+export const readCoreEnv = () => core.parse(process.env);
+export const readGatewayEnv = () => ({ ...readCoreEnv(), ...gateway.parse(process.env) });
+export type GatewayEnv = ReturnType<typeof readGatewayEnv>;
+export type CoreEnv = ReturnType<typeof readCoreEnv>;

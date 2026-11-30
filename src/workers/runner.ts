@@ -1,0 +1,96 @@
+import { startObservation } from "@langfuse/tracing";
+import { Worker } from "bullmq";
+import { and, eq, inArray } from "drizzle-orm";
+import Redis from "ioredis";
+import type { CoreEnv } from "../config/env";
+import type { Database } from "../db";
+import { asyncTasks } from "../db/schema";
+import { finishTask } from "../db/tasks";
+import { untilAborted } from "../llm/abort";
+import type { taskQueue } from "./queue";
+import { registry } from "./registry";
+
+const maxSteps = 8;
+const lockDuration = 90_000;
+
+export function startWorker(
+  db: Database,
+  env: Pick<CoreEnv, "REDIS_URL">,
+  taskQueueConfig: ReturnType<typeof taskQueue>,
+  timeoutMs = 60_000,
+) {
+  const redis = new Redis(env.REDIS_URL, { maxRetriesPerRequest: null });
+  redis.on("error", () => console.error("worker_redis_connection_error"));
+  const worker = new Worker<{ taskId: string }>(taskQueueConfig.name, async (job, token) => {
+    const { taskId } = job.data;
+    const [task] = await db.update(asyncTasks).set({ status: "running", updatedAt: new Date() })
+      .where(and(eq(asyncTasks.id, taskId), inArray(asyncTasks.status, ["pending", "running"])))
+      .returning();
+    if (!task) return;
+
+    const span = startObservation("worker.run", {
+      metadata: { taskId, sessionId: task.sourceSessionId, taskType: task.taskType },
+    });
+    const controller = new AbortController();
+    const { signal } = controller;
+    const timer = setTimeout(() => controller.abort(new DOMException("Worker timed out", "TimeoutError")), timeoutMs);
+    let steps = 0;
+    let outcome: Parameters<typeof finishTask>[2];
+    try {
+      const handler = registry.get(task.taskType);
+      if (!handler) throw new Error("Task handler unavailable");
+      const summary = await untilAborted(handler.run({
+        taskId,
+        signal,
+        maxSteps,
+        async step(run) {
+          signal.throwIfAborted();
+          if (++steps > maxSteps) throw new Error("Worker step limit exceeded");
+          const [current] = await db.select({ status: asyncTasks.status, payload: asyncTasks.payload })
+            .from(asyncTasks).where(eq(asyncTasks.id, taskId));
+          if (current?.status !== "running") {
+            controller.abort();
+            throw signal.reason;
+          }
+          signal.throwIfAborted();
+          return run(current.payload, signal);
+        },
+      }), signal);
+      outcome = { status: "completed", resultSummary: Array.from(summary.trim()).slice(0, 500).join("") };
+    } catch {
+      outcome = signal.reason?.name === "AbortError"
+        ? { status: "cancelled" }
+        : { status: "failed", errorMessage: signal.aborted ? "Worker timed out" : "Worker handler failed" };
+    } finally {
+      clearTimeout(timer);
+      controller.abort();
+    }
+
+    try {
+      if (!token || !await job.extendLock(token, lockDuration)) throw new Error("Worker lost job ownership");
+      if (await finishTask(db, task, outcome)) {
+        void taskQueueConfig.dispatch.notify(task.userId)
+          .catch(() => console.error("task_signal_failed", { taskId }));
+      }
+      if (outcome.status === "failed") span.update({ level: "ERROR", statusMessage: outcome.errorMessage });
+      console.info("worker_finished", { taskId, sessionId: task.sourceSessionId, status: outcome.status, steps });
+    } catch (error) {
+      span.update({ level: "ERROR", statusMessage: "Task state could not be committed" });
+      throw error;
+    } finally {
+      span.end();
+    }
+  }, {
+    connection: redis, prefix: taskQueueConfig.prefix, concurrency: 8, lockDuration,
+  });
+  worker.on("error", () => console.error("worker_error"));
+  worker.on("failed", (job) => console.error("worker_job_retry", { taskId: job?.data.taskId }));
+
+  return {
+    worker,
+    async close() {
+      await worker.close();
+      redis.disconnect();
+    },
+  };
+}

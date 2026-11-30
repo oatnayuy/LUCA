@@ -1,0 +1,66 @@
+import { Queue } from "bullmq";
+import Redis from "ioredis";
+import { and, asc, inArray, lt } from "drizzle-orm";
+import type { CoreEnv } from "../config/env";
+import type { Database } from "../db";
+import { asyncTasks } from "../db/schema";
+import type { TaskDispatch } from "../orchestrator/controlTools";
+import { registry } from "./registry";
+
+type RedisConfig = Pick<CoreEnv, "REDIS_URL" | "REDIS_PREFIX">;
+
+export function connectRedis(config: RedisConfig) {
+  const redis = new Redis(config.REDIS_URL, {
+    connectTimeout: 5000,
+    commandTimeout: 1500,
+    enableOfflineQueue: false,
+    maxRetriesPerRequest: 1,
+  });
+  redis.on("error", () => console.error("redis_connection_error"));
+  return redis;
+}
+
+export function eventChannel(prefix: string, userId: string) {
+  return `${prefix}:events:${userId}`;
+}
+
+export function taskQueue(config: RedisConfig, redis: Redis) {
+  const prefix = `${config.REDIS_PREFIX}:bull`;
+  const name = "async-tasks";
+  const queue = new Queue<{ taskId: string }>(name, {
+    prefix,
+    connection: redis,
+    defaultJobOptions: {
+      attempts: 5,
+      backoff: { type: "exponential", delay: 500 },
+      removeOnComplete: true,
+      removeOnFail: { count: 2000 },
+    },
+  });
+  queue.on("error", () => console.error("task_queue_error"));
+
+  const enqueue = async (taskId: string) => {
+    await queue.add("run", { taskId }, { jobId: taskId });
+  };
+
+  const dispatch: TaskDispatch = {
+    types: [...registry.keys()].sort(),
+    validate: (taskType, payload) => registry.get(taskType)?.payload.safeParse(payload).success === true,
+    enqueue,
+    async notify(userId) { await redis.publish(eventChannel(config.REDIS_PREFIX, userId), "task"); },
+  };
+
+  return {
+    queue, dispatch, prefix, name,
+    async reconcile(db: Database) {
+      const tasks = await db.select({ id: asyncTasks.id }).from(asyncTasks)
+        .where(and(inArray(asyncTasks.status, ["pending", "running"]), lt(asyncTasks.updatedAt, new Date(Date.now() - 15_000))))
+        .orderBy(asc(asyncTasks.updatedAt), asc(asyncTasks.id));
+      for (const { id } of tasks) {
+        const job = await queue.getJob(id);
+        if (!job) await enqueue(id);
+        else if (await job.isFailed()) await job.retry("failed", { resetAttemptsMade: true, resetAttemptsStarted: true });
+      }
+    },
+  };
+}

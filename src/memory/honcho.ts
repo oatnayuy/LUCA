@@ -1,5 +1,6 @@
 import { Honcho } from "@honcho-ai/sdk";
 import { z } from "zod";
+import { untilAborted } from "../llm/abort";
 import { untrusted } from "../context/untrusted";
 import type { MemoryMessage, MemoryProvider, MemorySession } from "./interface";
 
@@ -31,7 +32,7 @@ export function createHonchoMemory(options: ConstructorParameters<typeof Honcho>
   const honcho = new Honcho({ timeout: 5000, maxRetries: 0, ...options });
   const writes = new Map<string, Promise<void>>();
 
-  async function append(scope: MemorySession, history: MemoryMessage[], source: "turn" | "compaction") {
+  async function append(scope: MemorySession, history: MemoryMessage[]) {
     if (!history.length) return;
     const [user, assistant, session] = await Promise.all([
       scope.scopeType === "main"
@@ -46,11 +47,11 @@ export function createHonchoMemory(options: ConstructorParameters<typeof Honcho>
     for (let offset = 0; offset < history.length; offset += 50) {
       await session.addMessages(history.slice(offset, offset + 50).map(({ role, content }) =>
         (role === "user" ? user : assistant).message(content, {
-          metadata: { scopeType: scope.scopeType, source },
+          metadata: { scopeType: scope.scopeType, source: "turn" },
         })));
     }
 
-    if (scope.scopeType === "main" && source === "turn") {
+    if (scope.scopeType === "main") {
       const recent = history.filter(({ role }) => role === "user").at(-1)?.content;
       const profile = parseProfile(await user.chat(
         recent ? `${profileQuery}\nRecent user message: ${untrusted(recent.slice(0, 3000))}` : profileQuery,
@@ -66,32 +67,38 @@ export function createHonchoMemory(options: ConstructorParameters<typeof Honcho>
 
   return {
     async getSnapshot(userId, scopeType) {
-      if (scopeType === "side") {
-        const peer = await honcho.peer(profilePeer(userId));
-        const { items: [latest] } = await peer.conclusions.list({ session: profileSession(userId), size: 1 });
-        const profile = parseProfile(latest?.content ?? null);
-        return profile && Object.values(profile).some((value) => value !== "unspecified")
-          ? JSON.stringify(profile) : "";
-      }
+      try {
+        return await untilAborted((async () => {
+          if (scopeType === "side") {
+            const peer = await honcho.peer(profilePeer(userId));
+            const { items: [latest] } = await peer.conclusions.list({ session: profileSession(userId), size: 1 });
+            const profile = parseProfile(latest?.content ?? null);
+            return profile && Object.values(profile).some((value) => value !== "unspecified")
+              ? JSON.stringify(profile) : "";
+          }
 
-      const peer = await honcho.peer(mainPeer(userId));
-      const context = await peer.context();
-      return [...(context.peerCard ?? []), context.representation ?? ""].filter(Boolean).join("\n").slice(0, 12_000);
+          const peer = await honcho.peer(mainPeer(userId));
+          const context = await peer.context();
+          return [...(context.peerCard ?? []), context.representation ?? ""].filter(Boolean).join("\n").slice(0, 12_000);
+        })(), AbortSignal.timeout(1500));
+      } catch {
+        console.warn("honcho_snapshot_unavailable", { scopeType });
+        return "";
+      }
     },
 
     ingestTurnAsync(scope, userText, assistantText) {
       const history: MemoryMessage[] = [{ role: "user", content: userText }];
       if (assistantText) history.push({ role: "assistant", content: assistantText });
       const work = (writes.get(scope.id) ?? Promise.resolve())
-        .then(() => append(scope, history, "turn"))
+        .then(() => append(scope, history))
         .catch(() => console.error("honcho_ingest_failed", { sessionId: scope.id }))
         .finally(() => { if (writes.get(scope.id) === work) writes.delete(scope.id); });
       writes.set(scope.id, work);
     },
 
-    async flush(scope, history) {
+    async flush(scope) {
       await writes.get(scope.id);
-      await append(scope, history, "compaction");
     },
   };
 }

@@ -80,3 +80,6 @@ bun run smoke:real fallback
 ```
 
 验收日志提供生成、任务、Langfuse Trace ID 和 token 用量。测试会话和 Trace 会留在本地服务以供核验。已有的 `bun test` 独立运行，不使用方舟密钥或本地 Honcho、Langfuse。
+
+
+任务通知统一由客户端调用 `POST /inbox/ack` 确认。客户端展示 SSE 的 task 事件、信箱通知，或从主线回复中展示 completed 任务结果后，使用任务 ID 确认。任务账本进入模型上下文时仍保留未确认状态，因为进入上下文无法证明回复已经送达并展示。确认操作幂等，且只更新当前用户的终态任务。

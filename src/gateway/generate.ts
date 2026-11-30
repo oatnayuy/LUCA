@@ -99,6 +99,7 @@ export function createGenerator(options: {
     let emitted = "";
     let session: Session | undefined;
     let storedInput = false;
+    let outputBlocked = false;
 
     try {
       [session] = await db.select().from(sessions).where(condition);
@@ -133,7 +134,7 @@ export function createGenerator(options: {
       estimatedTokens = context.estimatedTokens;
 
       if (estimatedTokens > options.threshold) {
-        const signal = AbortSignal.any([job.signal, AbortSignal.timeout(20_000)]);
+        const signal = AbortSignal.any([job.signal, AbortSignal.timeout(50_000)]);
         const current = session;
         try {
           session = await untilAborted(compact(db, session, context, {
@@ -152,7 +153,10 @@ export function createGenerator(options: {
       const rows = await orchestrate(routeStream(options.models.primary, options.models.fallback, metadata, { parentSpanContext: parent }),
         context, session.id, job.signal, async (text) => {
           const allowed = await untilAborted(Promise.resolve(options.guardrails.output(text, emitted)), job.signal);
-          if (!allowed) throw new Error("Output blocked");
+          if (!allowed) {
+            outputBlocked = true;
+            throw new Error("Output blocked");
+          }
           job.signal.throwIfAborted();
           await job.delta(text);
           emitted += text;
@@ -181,7 +185,10 @@ export function createGenerator(options: {
       status = job.signal.aborted ? "interrupted" : "failed";
       return status;
     } finally {
-      if (storedInput && session && !job.recovering) memory.ingestTurnAsync(session, job.text, emitted);
+      if (storedInput && session && !job.recovering && !outputBlocked &&
+          (status === "done" || (status === "interrupted" && emitted.length > 0))) {
+        memory.ingestTurnAsync(session, job.text, emitted);
+      }
       observation.update({ metadata: { ...metadata, status, estimatedTokens, recovered: job.recovering } });
       observation.end();
     }

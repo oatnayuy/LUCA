@@ -200,3 +200,51 @@ test("a finished dispatch pair is committed before the next model step can be in
     await fixture.close();
   }
 }, 8000);
+
+test("replay closes at a later cursor or expired stream and rate-limit failures allow reads", async () => {
+  const fixture = await gatewayFixture(new MockLanguageModelV4({ doStream: reply("okay") }));
+  const id = crypto.randomUUID();
+  const meta = `${fixture.env.REDIS_PREFIX}:generation:${id}`;
+  const stream = `${fixture.env.REDIS_PREFIX}:stream:${id}`;
+  try {
+    await fixture.redis.hset(meta, { userId: fixture.userId, sessionId: crypto.randomUUID(), terminalId: "9-2" });
+    await fixture.redis.xadd(stream, "9-2", "type", "done", "data", "{}");
+    const response = await fixture.get(`/chat/stream?generationId=${id}&lastEventId=10-0`);
+    expect(await Promise.race([response.text(), Bun.sleep(1000).then(() => "timed out")])).toContain("ready");
+
+    await fixture.redis.del(stream);
+    const expired = await fixture.get(`/chat/stream?generationId=${id}`);
+    expect(await Promise.race([expired.text(), Bun.sleep(1000).then(() => "timed out")])).toContain("ready");
+
+    const evaluate = fixture.redis.eval.bind(fixture.redis);
+    fixture.redis.eval = ((...args: unknown[]) => {
+      if (String(args[0]).includes("INCR")) return Promise.reject(new Error("Transient limiter failure"));
+      return Reflect.apply(evaluate, fixture.redis, args);
+    }) as typeof fixture.redis.eval;
+    expect((await fixture.get("/tasks")).status).toBe(200);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("blocked output never enters Honcho even after safe text was emitted", async () => {
+  let ingested = 0;
+  const fixture = await gatewayFixture(new MockLanguageModelV4({ doStream: modelStream(
+    { type: "text-start", id: "answer" },
+    { type: "text-delta", id: "answer", delta: "safe" },
+    { type: "text-delta", id: "answer", delta: "blocked" },
+    { type: "text-end", id: "answer" }, finish(),
+  ) }), {
+    async getSnapshot() { return ""; }, async flush() {},
+    ingestTurnAsync() { ingested++; },
+  }, { input: () => true, output: (delta) => delta !== "blocked" });
+  try {
+    const stream = sse(await fixture.post("/chat/stream", { scope: main, text: "test" }));
+    await stream.next("ready");
+    await stream.next("failed");
+    await stream.close();
+    expect(ingested).toBe(0);
+  } finally {
+    await fixture.close();
+  }
+});

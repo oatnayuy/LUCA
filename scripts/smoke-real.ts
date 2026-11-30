@@ -45,7 +45,7 @@ report("start", { startedAt, primary: env.LLM_PRIMARY_MODEL, fallback: env.LLM_F
 
 function gateway(overrides: Partial<GatewayEnv> = {}) {
   const { gateway, memory } = runtimeGateway({ ...config, ...overrides }, db, redis, tasks.dispatch);
-  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: gateway.app.fetch });
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 30, fetch: gateway.app.fetch });
   return {
     url: server.url, memory,
     async stop() { await server.stop(true); await gateway.close(); },

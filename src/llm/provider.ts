@@ -12,6 +12,17 @@ export type ModelV4 = Extract<LanguageModel, { specificationVersion: "v4" }>;
 type StreamPart = Awaited<ReturnType<ModelV4["doStream"]>>["stream"] extends ReadableStream<infer Part> ? Part : never;
 type TraceMetadata = Record<string, string>;
 
+function compatibleBody(body: Record<string, any>) {
+  const system = body.messages.filter((message: { role: string }) => message.role === "system");
+  return {
+    ...body,
+    messages: [
+      ...(system.length ? [{ role: "system", content: system.map((message: { content: string }) => message.content).join("\n\n") }] : []),
+      ...body.messages.filter((message: { role: string }) => message.role !== "system"),
+    ],
+  };
+}
+
 export function createModels(env: GatewayEnv) {
   const select = (spec: string): ModelV4 => {
     const colon = spec.indexOf(":");
@@ -22,10 +33,11 @@ export function createModels(env: GatewayEnv) {
         name: "ark", baseURL: env.ARK_BASE_URL, apiKey: env.ARK_API_KEY,
         includeUsage: true,
         supportsStructuredOutputs: true,
-        transformRequestBody: (body) => ({ ...body, thinking: { type: "disabled" } }),
+        transformRequestBody: (body) => ({ ...compatibleBody(body), thinking: { type: "disabled" } }),
       }).chatModel(name);
       case "anthropic": return createAnthropic({ apiKey: env.ANTHROPIC_API_KEY })(name);
       default: return createOpenAICompatible({
+        transformRequestBody: compatibleBody,
         name: "compatible", baseURL: env.OPENAI_COMPATIBLE_BASE_URL!, apiKey: env.OPENAI_COMPATIBLE_API_KEY,
         supportsStructuredOutputs: true,
       }).chatModel(name);
@@ -120,7 +132,7 @@ export function routeStream(
                 throw new Error("Model ended before producing a response");
               }
               if (part.type !== "raw" && part.type !== "ping") buffered.push(part);
-              if ((part.type === "text-delta" && part.delta) || part.type === "tool-call" || part.type === "finish") break;
+              if (((part.type === "text-delta" || part.type === "reasoning-delta") && part.delta) || part.type === "tool-call" || part.type === "finish") break;
               if (buffered.length >= 4096) throw new Error("Model prelude exceeded the buffer limit");
             }
             clearTimeout(timer);

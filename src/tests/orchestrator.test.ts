@@ -52,3 +52,18 @@ test("fallback switches on first-token timeout and preserves earlier tool effect
     if (failAfterTool) expect(fallback.doStreamCalls[0].prompt.some(({ role }) => role === "tool")).toBe(true);
   }
 });
+
+test("reasoning deltas release the first-token deadline without switching models", async () => {
+  const primary = new MockLanguageModelV4({ doStream: modelStream(
+    { type: "reasoning-start", id: "thought" },
+    { type: "reasoning-delta", id: "thought", delta: "thinking" },
+    120, { type: "reasoning-end", id: "thought" },
+    { type: "text-start", id: "answer" }, { type: "text-delta", id: "answer", delta: "done" },
+    { type: "text-end", id: "answer" }, finish(),
+  ) });
+  const fallback = new MockLanguageModelV4({ doStream: reply("backup") });
+  const rows = await orchestrate(routeStream(primary, fallback, {}, { firstTokenMs: 50 }),
+    { ...prompt, tools: {} }, "fixture", new AbortController().signal, async () => {});
+  expect(rows.at(-1)?.content).toBe("done");
+  expect(fallback.doStreamCalls).toHaveLength(0);
+});

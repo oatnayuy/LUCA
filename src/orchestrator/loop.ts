@@ -26,7 +26,7 @@ export async function orchestrate(
     providerOptions: {
       openai: { parallelToolCalls: false },
       ark: { parallelToolCalls: false },
-      anthropic: { disableParallelToolUse: true, cacheControl: { type: "ephemeral" } },
+      anthropic: { disableParallelToolUse: true },
     },
     toolCallConcurrency: 1,
     maxRetries: 0,

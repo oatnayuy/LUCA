@@ -56,6 +56,7 @@ const deltaScript = `
 if redis.call('GET', KEYS[1]) ~= ARGV[1] then return false end
 local id = redis.call('XADD', KEYS[2], '*', 'type', 'delta', 'data', ARGV[2])
 redis.call('EXPIRE', KEYS[2], ARGV[3])
+redis.call('HSET', KEYS[3], 'streamStarted', '1')
 return id
 `;
 
@@ -114,7 +115,7 @@ export function createDebouncer(redis: Redis, prefix: string, generate: (job: Ge
           if (await redis.get(leaseKey) !== token) throw new Error("Generation lease lost");
         },
         async delta(text) {
-          if (!await redis.eval(deltaScript, 2, leaseKey, stream, token, JSON.stringify({ text }), replaySeconds)) {
+          if (!await redis.eval(deltaScript, 3, leaseKey, stream, meta, token, JSON.stringify({ text }), replaySeconds)) {
             throw new Error("Generation lease lost");
           }
         },

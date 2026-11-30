@@ -103,7 +103,12 @@ export function createGateway(options: Parameters<typeof createGenerator>[0] & {
     c.set("userId", identity.data.sub);
     c.header("Cache-Control", "no-store");
     const isChat = c.req.path === "/chat/stream" && c.req.method === "POST";
-    const count = Number(await redis.eval(rateLimit, 1, `${prefix}:rate:${isChat ? "chat" : "read"}:${identity.data.sub}`));
+    let count = 0;
+    try {
+      count = Number(await redis.eval(rateLimit, 1, `${prefix}:rate:${isChat ? "chat" : "read"}:${identity.data.sub}`));
+    } catch {
+      console.warn("rate_limit_unavailable", { path: c.req.routePath });
+    }
     if (count > (isChat ? 24 : 180)) {
       c.header("Retry-After", "60");
       return c.json({ error: "rate_limited" }, 429);
@@ -152,8 +157,15 @@ export function createGateway(options: Parameters<typeof createGenerator>[0] & {
               if (change.type !== "delta") return;
             }
             if (!changes.length) {
-              const terminalId = await redis.hget(streamKeys(prefix, generation.id).meta, "terminalId");
-              if (terminalId === cursor) return;
+              const keys = streamKeys(prefix, generation.id);
+              const [owner, terminalId, started] = await redis.hmget(keys.meta, "userId", "terminalId", "streamStarted");
+              if (!owner) return;
+              if (terminalId) {
+                const [time, sequence] = cursor.split("-").map(BigInt);
+                const [endTime, endSequence] = terminalId.split("-").map(BigInt);
+                if (time > endTime || (time === endTime && sequence >= endSequence)) return;
+              }
+              if ((terminalId || started || cursor !== "0-0") && !await redis.exists(keys.stream)) return;
             }
           }
           const now = Date.now();

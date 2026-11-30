@@ -116,3 +116,39 @@ test("Honcho v3 adapter exposes private memory only to main and isolates side hi
     await honchoServer.stop(true);
   }
 }, 12_000);
+
+test("Honcho snapshots tolerate missing profiles and timeouts, and flush does not duplicate turns", async () => {
+  let mode = "ok";
+  let appended = 0;
+  const server = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch(request) {
+    if (mode === "timeout") await Bun.sleep(200);
+    if (mode !== "ok") return new Response(null, { status: 404 });
+    const path = new URL(request.url).pathname;
+    if (path.endsWith("/messages")) {
+      const body = await request.json();
+      appended += body.messages.length;
+      return Response.json(body.messages);
+    }
+    if (path.endsWith("/chat")) return Response.json({ content: null });
+    if (path.endsWith("/context")) return Response.json({ representation: "memory" });
+    if (path.endsWith("/conclusions/list")) return new Response(null, { status: 404 });
+    const body = request.method === "POST" ? await request.json() : {};
+    return Response.json({ id: body.id });
+  } });
+  try {
+    const memory = createHonchoMemory({ workspaceId: "fixture", baseURL: server.url.origin,
+      apiKey: "fixture", timeout: 40 });
+    const scope = { id: crypto.randomUUID(), userId: "fixture", scopeType: "main" as const };
+    memory.ingestTurnAsync(scope, "original", "answer");
+    await memory.flush(scope, [{ role: "user", content: "original" }]);
+    await memory.flush(scope, [{ role: "assistant", content: "answer" }]);
+    expect(appended).toBe(2);
+    expect(await memory.getSnapshot("new", "side")).toBe("");
+    mode = "missing";
+    expect(await memory.getSnapshot("new", "main")).toBe("");
+    mode = "timeout";
+    for (const type of ["main", "side"] as const) expect(await memory.getSnapshot("slow", type)).toBe("");
+  } finally {
+    await server.stop(true);
+  }
+});

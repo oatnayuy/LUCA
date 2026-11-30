@@ -69,6 +69,7 @@ export async function assemble(db: Database, session: Session, tools: ToolSet) {
   if (session.compactionSummary) {
     prefix.push({ role: "system", content: `Archived history summary:\n${untrusted(session.compactionSummary)}` });
   }
+  prefix[prefix.length - 1].providerOptions = { anthropic: { cacheControl: { type: "ephemeral" } } };
   const history = modelMessages(rows);
   const toolSchemas = await Promise.all(Object.entries(sortedTools).map(async ([name, tool]) => ({
     name, description: tool.description, schema: await asSchema(tool.inputSchema).jsonSchema,

@@ -28,12 +28,14 @@ export function summarizeWith(model: LanguageModel): Summarize {
       prompt: untrusted(JSON.stringify({
         previous,
         archived: archived.map(({ role, content, toolCalls, toolCallId, toolName }) =>
-          ({ role, content, toolCalls, toolCallId, toolName })),
+          ({ role, content: role === "tool" && content && content.length > 2000
+            ? content.slice(0, 2000) + "\n[tool result truncated]" : content,
+            toolCalls, toolCallId, toolName })),
       })),
       output: Output.object({ schema: summarySchema }),
       maxOutputTokens: 1800,
       abortSignal: signal,
-      timeout: 15_000,
+      timeout: 45_000,
       maxRetries: 0,
     });
     return `[核心硬约束与偏好]\n${output.constraintsAndPreferences}\n` +

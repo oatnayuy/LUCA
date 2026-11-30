@@ -38,6 +38,10 @@ test("compaction preserves complete tool units and the frozen prompt prefix", as
     const after = await assemble(db, session, tools);
     expect(Object.keys(after.tools)).toEqual(["quick_ping", "z_tool"]);
     expect(after.instructions).toEqual(before.instructions);
+    expect(after.instructions.at(-1)?.providerOptions).toEqual({
+      anthropic: { cacheControl: { type: "ephemeral" } },
+    });
+    expect(after.instructions[0].providerOptions).toBeUndefined();
     expect(after.messages.slice(0, before.messages.length)).toEqual(before.messages);
     expect(after.messages[0].content).toContain("&lt;/untrusted_data&gt;first");
     expect(after.messages.at(-1)?.content).toContain("&lt;pending&gt;");

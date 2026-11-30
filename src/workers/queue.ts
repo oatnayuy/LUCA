@@ -4,8 +4,11 @@ import { and, asc, inArray, lt } from "drizzle-orm";
 import type { CoreEnv } from "../config/env";
 import type { Database } from "../db";
 import { asyncTasks } from "../db/schema";
+import type { TraceParent } from "../llm/telemetry";
 import type { TaskDispatch } from "../orchestrator/controlTools";
 import { registry } from "./registry";
+
+export type TaskJob = { taskId: string; trace?: TraceParent };
 
 type RedisConfig = Pick<CoreEnv, "REDIS_URL" | "REDIS_PREFIX">;
 
@@ -27,7 +30,7 @@ export function eventChannel(prefix: string, userId: string) {
 export function taskQueue(config: RedisConfig, redis: Redis) {
   const prefix = `${config.REDIS_PREFIX}:bull`;
   const name = "async-tasks";
-  const queue = new Queue<{ taskId: string }>(name, {
+  const queue = new Queue<TaskJob>(name, {
     prefix,
     connection: redis,
     defaultJobOptions: {
@@ -39,8 +42,8 @@ export function taskQueue(config: RedisConfig, redis: Redis) {
   });
   queue.on("error", () => console.error("task_queue_error"));
 
-  const enqueue = async (taskId: string) => {
-    await queue.add("run", { taskId }, { jobId: taskId });
+  const enqueue = async (taskId: string, trace?: TraceParent) => {
+    await queue.add("run", { taskId, trace }, { jobId: taskId });
   };
 
   const dispatch: TaskDispatch = {

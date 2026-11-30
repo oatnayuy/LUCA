@@ -56,7 +56,7 @@ export async function compact(
   db: Database,
   session: Session,
   context: { estimatedTokens: number; rows: Message[] },
-  options: { threshold: number; keepRecentTokens: number; summarize: Summarize; memory: MemoryProvider },
+  options: { threshold: number; keepRecentTokens: number; summarize: Summarize; memory: MemoryProvider; assertOwner?: () => Promise<void> },
   signal?: AbortSignal,
 ): Promise<Session> {
   if (context.estimatedTokens <= options.threshold) return session;
@@ -74,6 +74,8 @@ export async function compact(
 
   return db.transaction(async (tx) => {
     const [current] = await tx.select().from(sessions).where(eq(sessions.id, session.id)).for("update");
+    await options.assertOwner?.();
+    signal?.throwIfAborted();
     if (current.compactionSummary !== session.compactionSummary ||
         current.frozenMemorySnapshot !== session.frozenMemorySnapshot) return current;
 

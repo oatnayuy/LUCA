@@ -1,15 +1,18 @@
+import { startObservation } from "@langfuse/tracing";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { tool } from "ai";
 import { z } from "zod";
 import { untrusted } from "../context/untrusted";
-import type { Database } from "../db";
+import type { Database, DbTransaction } from "../db";
 import { asyncTasks } from "../db/schema";
 import type { Session, TaskPayload } from "../db/schema";
 import { finishTask } from "../db/tasks";
+import { untilAborted } from "../llm/abort";
+import type { TraceParent } from "../llm/telemetry";
 
 export interface TaskDispatch {
   types: readonly string[];
-  enqueue(taskId: string): Promise<void>;
+  enqueue(taskId: string, trace?: TraceParent): Promise<void>;
   notify(userId: string): Promise<void>;
   validate(taskType: string, payload: TaskPayload): boolean;
 }
@@ -19,7 +22,14 @@ const payload = z.record(z.string(), z.json()).refine(
   (value) => Buffer.byteLength(JSON.stringify(value)) <= 8192, "Task payload cannot exceed 8 KiB",
 );
 
-export function controlTools(db: Database, owner: Session, dispatch: TaskDispatch, allowPing = false) {
+export function controlTools(
+  db: Database,
+  owner: Session,
+  dispatch: TaskDispatch,
+  allowPing = false,
+  write = <T>(run: (tx: DbTransaction) => Promise<T>) => db.transaction(run),
+  parentSpanContext?: TraceParent,
+) {
   const access = (id: string) => and(
     eq(asyncTasks.id, id), eq(asyncTasks.userId, owner.userId), eq(asyncTasks.sourceSessionId, owner.id),
   );
@@ -38,13 +48,19 @@ export function controlTools(db: Database, owner: Session, dispatch: TaskDispatc
       async execute(input, { abortSignal }) {
         if (!reserve(abortSignal)) return { status: "tool_budget_exceeded" };
         if (!dispatch.validate(input.taskType, input.payload)) return { status: "invalid_task" };
-        const [{ id }] = await db.insert(asyncTasks).values({
+        const [{ id }] = await write((tx) => tx.insert(asyncTasks).values({
           ...input, userId: owner.userId, sourceSessionId: owner.id,
-        }).returning({ id: asyncTasks.id });
+        }).returning({ id: asyncTasks.id }));
+        const metadata = { taskId: id, sessionId: owner.id };
+        const span = startObservation("task.dispatch", { metadata }, { asType: "tool", parentSpanContext });
         try {
-          await dispatch.enqueue(id);
+          const { traceId, spanId, traceFlags } = span.otelSpan.spanContext();
+          await untilAborted(dispatch.enqueue(id, { traceId, spanId, traceFlags }), AbortSignal.timeout(250));
         } catch {
-          console.error("task_enqueue_deferred", { taskId: id, sessionId: owner.id });
+          span.update({ level: "WARNING", statusMessage: "Enqueue deferred" });
+          console.error("task_enqueue_deferred", metadata);
+        } finally {
+          span.end();
         }
         return { taskId: id, status: "pending" as const };
       },
@@ -66,7 +82,7 @@ export function controlTools(db: Database, owner: Session, dispatch: TaskDispatc
       inputSchema: z.object({ taskId, patchPayload: payload }),
       async execute(input, { abortSignal }) {
         if (!reserve(abortSignal)) return { status: "tool_budget_exceeded" };
-        return db.transaction(async (tx) => {
+        return write(async (tx) => {
           const [row] = await tx.select().from(asyncTasks).where(and(
             access(input.taskId), inArray(asyncTasks.status, ["pending", "running"]),
           )).for("update");
@@ -83,9 +99,9 @@ export function controlTools(db: Database, owner: Session, dispatch: TaskDispatc
       inputSchema: z.object({ taskId }),
       async execute(input, { abortSignal }) {
         if (!reserve(abortSignal)) return { status: "tool_budget_exceeded" };
-        const cancelled = await finishTask(db, {
+        const cancelled = await write((tx) => finishTask(tx, {
           id: input.taskId, userId: owner.userId, sourceSessionId: owner.id,
-        }, { status: "cancelled" });
+        }, { status: "cancelled" }));
         if (cancelled) void dispatch.notify(owner.userId).catch(() => console.error("task_signal_failed", { taskId: input.taskId }));
         return { status: cancelled ? "cancelled" : "not_cancellable" };
       },

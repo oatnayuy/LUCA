@@ -1,4 +1,5 @@
 import { and, asc, desc, eq, inArray, isNull, or } from "drizzle-orm";
+import { asSchema } from "ai";
 import type { AssistantContent, ModelMessage, SystemModelMessage, ToolContent, ToolSet } from "ai";
 import type { Database } from "../db";
 import { asyncTasks, messages } from "../db/schema";
@@ -68,9 +69,9 @@ export async function assemble(db: Database, session: Session, tools: ToolSet) {
     prefix.push({ role: "system", content: `Archived history summary:\n${untrusted(session.compactionSummary)}` });
   }
   const history = modelMessages(rows);
-  const toolSchemas = Object.entries(sortedTools).map(([name, tool]) => ({
-    name, description: tool.description, schema: tool.inputSchema,
-  }));
+  const toolSchemas = await Promise.all(Object.entries(sortedTools).map(async ([name, tool]) => ({
+    name, description: tool.description, schema: await asSchema(tool.inputSchema).jsonSchema,
+  })));
   return {
     instructions: prefix,
     tools: sortedTools,
@@ -80,7 +81,7 @@ export async function assemble(db: Database, session: Session, tools: ToolSet) {
   };
 }
 
-export async function appendUserMessage(db: Database, session: Session, text: string, now = new Date(), id?: string) {
+export async function appendUserMessage(db: Pick<Database, "select" | "insert">, session: Session, text: string, now = new Date(), id?: string) {
   const tasks = await db.select({
     id: asyncTasks.id,
     title: asyncTasks.title,
@@ -97,5 +98,6 @@ export async function appendUserMessage(db: Database, session: Session, text: st
   if (tasks.length) {
     content += `\n<active_tasks_ledger>\n${untrusted(JSON.stringify(tasks))}\n</active_tasks_ledger>`;
   }
-  await db.insert(messages).values({ id, sessionId: session.id, role: "user", status: "done", content });
+  await db.insert(messages).values({ id, sessionId: session.id, role: "user", status: "done", content })
+    .onConflictDoNothing({ target: messages.id });
 }

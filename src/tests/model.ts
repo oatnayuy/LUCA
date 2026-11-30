@@ -38,7 +38,7 @@ export const reply = (text: string) => modelStream(
   finish(),
 );
 
-export const call = (toolName: string, input: object, toolCallId = crypto.randomUUID()): Part =>
+export const call = (toolName: string, input: object, toolCallId: string = crypto.randomUUID()): Part =>
   ({ type: "tool-call", toolName, input: JSON.stringify(input), toolCallId });
 
 export { MockLanguageModelV4 };

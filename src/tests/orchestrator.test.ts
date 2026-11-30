@@ -43,7 +43,7 @@ test("fallback switches on first-token timeout and preserves earlier tool effect
     } });
     const fallback = new MockLanguageModelV4({ doStream: reply("backup") });
 
-    const rows = await orchestrate(routeStream(primary, fallback, {}, 70),
+    const rows = await orchestrate(routeStream(primary, fallback, {}, { firstTokenMs: 70 }),
       { ...prompt, tools: { quick_ping } }, "session", signal, async () => {});
     expect(executions).toBe(failAfterTool ? 1 : 0);
     expect(primary.doStreamCalls).toHaveLength(failAfterTool ? 2 : 1);

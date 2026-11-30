@@ -7,7 +7,7 @@ import type { Database } from "../db";
 import { asyncTasks } from "../db/schema";
 import { finishTask } from "../db/tasks";
 import { untilAborted } from "../llm/abort";
-import type { taskQueue } from "./queue";
+import type { TaskJob, taskQueue } from "./queue";
 import { registry } from "./registry";
 
 const maxSteps = 8;
@@ -21,16 +21,15 @@ export function startWorker(
 ) {
   const redis = new Redis(env.REDIS_URL, { maxRetriesPerRequest: null });
   redis.on("error", () => console.error("worker_redis_connection_error"));
-  const worker = new Worker<{ taskId: string }>(taskQueueConfig.name, async (job, token) => {
+  const worker = new Worker<TaskJob>(taskQueueConfig.name, async (job, token) => {
     const { taskId } = job.data;
     const [task] = await db.update(asyncTasks).set({ status: "running", updatedAt: new Date() })
       .where(and(eq(asyncTasks.id, taskId), inArray(asyncTasks.status, ["pending", "running"])))
       .returning();
     if (!task) return;
 
-    const span = startObservation("worker.run", {
-      metadata: { taskId, sessionId: task.sourceSessionId, taskType: task.taskType },
-    });
+    const metadata = { taskId, sessionId: task.sourceSessionId, taskType: task.taskType };
+    const span = startObservation("worker.run", { metadata }, { parentSpanContext: job.data.trace });
     const controller = new AbortController();
     const { signal } = controller;
     const timer = setTimeout(() => controller.abort(new DOMException("Worker timed out", "TimeoutError")), timeoutMs);
@@ -72,6 +71,7 @@ export function startWorker(
         void taskQueueConfig.dispatch.notify(task.userId)
           .catch(() => console.error("task_signal_failed", { taskId }));
       }
+      span.update({ metadata: { ...metadata, status: outcome.status, steps } });
       if (outcome.status === "failed") span.update({ level: "ERROR", statusMessage: outcome.errorMessage });
       console.info("worker_finished", { taskId, sessionId: task.sourceSessionId, status: outcome.status, steps });
     } catch (error) {

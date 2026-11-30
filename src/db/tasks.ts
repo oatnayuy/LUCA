@@ -1,5 +1,5 @@
 import { and, eq, inArray } from "drizzle-orm";
-import type { Database } from ".";
+import type { Database, DbTransaction } from ".";
 import { asyncTasks, inboxEvents } from "./schema";
 
 type Outcome =
@@ -8,7 +8,7 @@ type Outcome =
   | { status: "cancelled" };
 
 export async function finishTask(
-  db: Database,
+  db: Database | DbTransaction,
   task: { id: string; userId: string; sourceSessionId: string },
   outcome: Outcome,
 ) {

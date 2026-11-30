@@ -16,6 +16,7 @@ const profileQuery =
 const userKey = (id: string) => new Bun.CryptoHasher("sha256").update(id).digest("hex");
 const mainPeer = (id: string) => `user-${userKey(id)}`;
 const profilePeer = (id: string) => `profile-${userKey(id)}`;
+const profileSession = (id: string) => `public-profile-${userKey(id)}`;
 
 function parseProfile(raw: string | null) {
   if (!raw) return null;
@@ -49,7 +50,7 @@ export function createHonchoMemory(options: ConstructorParameters<typeof Honcho>
         })));
     }
 
-    if (scope.scopeType === "main") {
+    if (scope.scopeType === "main" && source === "turn") {
       const recent = history.filter(({ role }) => role === "user").at(-1)?.content;
       const profile = parseProfile(await user.chat(
         recent ? `${profileQuery}\nRecent user message: ${untrusted(recent.slice(0, 3000))}` : profileQuery,
@@ -57,7 +58,8 @@ export function createHonchoMemory(options: ConstructorParameters<typeof Honcho>
       ));
       if (profile && Object.values(profile).some((value) => value !== "unspecified")) {
         const peer = await honcho.peer(profilePeer(scope.userId), { configuration: { observeMe: false } });
-        await peer.conclusions.create({ content: JSON.stringify(profile) });
+        const session = await honcho.session(profileSession(scope.userId), { peers: [peer] });
+        await peer.conclusions.create({ content: JSON.stringify(profile), sessionId: session.id });
       }
     }
   }
@@ -66,7 +68,10 @@ export function createHonchoMemory(options: ConstructorParameters<typeof Honcho>
     async getSnapshot(userId, scopeType) {
       if (scopeType === "side") {
         const peer = await honcho.peer(profilePeer(userId));
-        const profile = parseProfile(await peer.chat(profileQuery, { responseFormat: profileFormat }));
+        const profile = parseProfile(await peer.chat(profileQuery, {
+          responseFormat: profileFormat,
+          sessions: [profileSession(userId)],
+        }));
         return profile && Object.values(profile).some((value) => value !== "unspecified")
           ? JSON.stringify(profile) : "";
       }

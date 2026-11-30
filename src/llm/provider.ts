@@ -6,6 +6,7 @@ import type { LanguageModel } from "ai";
 import { startObservation } from "@langfuse/tracing";
 import type { GatewayEnv } from "../config/env";
 import { untilAborted } from "./abort";
+import type { TraceParent } from "./telemetry";
 
 export type ModelV4 = Extract<LanguageModel, { specificationVersion: "v4" }>;
 type StreamPart = Awaited<ReturnType<ModelV4["doStream"]>>["stream"] extends ReadableStream<infer Part> ? Part : never;
@@ -31,12 +32,12 @@ export function createModels(env: GatewayEnv) {
   };
 }
 
-function measured(model: ModelV4, metadata: TraceMetadata): ModelV4 {
+export function measureSummary(model: ModelV4, metadata: TraceMetadata, parentSpanContext?: TraceParent): ModelV4 {
   return wrapLanguageModel({
     model,
     middleware: {
       async wrapGenerate({ doGenerate }) {
-        const span = startObservation("llm.summary", { model: model.modelId, metadata }, { asType: "generation" });
+        const span = startObservation("llm.summary", { model: model.modelId, metadata }, { asType: "generation", parentSpanContext });
         try {
           const result = await doGenerate();
           span.update({ usageDetails: usageDetails(result.usage) });
@@ -60,9 +61,12 @@ function usageDetails(usage: Extract<StreamPart, { type: "finish" }>["usage"]) {
   };
 }
 
-export { measured as measureSummary };
-
-export function routeStream(primary: ModelV4, fallback: ModelV4, metadata: TraceMetadata, firstTokenMs = 8000): ModelV4 {
+export function routeStream(
+  primary: ModelV4,
+  fallback: ModelV4,
+  metadata: TraceMetadata,
+  { firstTokenMs = 8000, parentSpanContext }: { firstTokenMs?: number; parentSpanContext?: TraceParent } = {},
+): ModelV4 {
   let usingFallback = false;
   let step = 0;
   return wrapLanguageModel({
@@ -74,7 +78,7 @@ export function routeStream(primary: ModelV4, fallback: ModelV4, metadata: Trace
           const span = startObservation("llm.stream", {
             model: model.modelId,
             metadata: { ...metadata, step: stepNumber, fallback: usingFallback, provider: model.provider },
-          }, { asType: "generation" });
+          }, { asType: "generation", parentSpanContext });
           const controller = new AbortController();
           const signal = AbortSignal.any([controller.signal, ...(params.abortSignal ? [params.abortSignal] : [])]);
           const timer = setTimeout(() => controller.abort(new DOMException("Model first token timed out", "TimeoutError")), firstTokenMs);
@@ -97,6 +101,9 @@ export function routeStream(primary: ModelV4, fallback: ModelV4, metadata: Trace
               if (next.done) throw new Error("Model ended before producing a response");
               const part = next.value;
               if (part.type === "error") throw part.error;
+              if (part.type === "finish" && ["error", "interrupted"].includes(part.finishReason.unified)) {
+                throw new Error("Model ended before producing a response");
+              }
               if (part.type !== "raw" && part.type !== "ping") buffered.push(part);
               if ((part.type === "text-delta" && part.delta) || part.type === "tool-call" || part.type === "finish") break;
               if (buffered.length >= 4096) throw new Error("Model prelude exceeded the buffer limit");

@@ -24,7 +24,7 @@ export async function orchestrate(
     prepareStep: ({ stepNumber }) => stepNumber >= 2 ? { activeTools: [], toolChoice: "none" } : undefined,
     providerOptions: {
       openai: { parallelToolCalls: false },
-      anthropic: { disableParallelToolUse: true },
+      anthropic: { disableParallelToolUse: true, cacheControl: { type: "ephemeral" } },
     },
     toolCallConcurrency: 1,
     maxRetries: 0,
@@ -62,7 +62,9 @@ export async function orchestrate(
     if (part.type === "text-delta" && part.text) await delta(part.text);
     if (part.type === "error") throw part.error;
     if (part.type === "abort") throw new DOMException("Stream aborted", "AbortError");
-    if (part.type === "finish") complete = part.finishReason !== "error";
+    if (part.type === "finish") {
+      complete = !["error", "interrupted", "content-filter"].includes(part.finishReason);
+    }
   }
   signal.throwIfAborted();
   if (!finished || !complete) throw new Error("Model stream did not finish");

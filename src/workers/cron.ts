@@ -7,6 +7,7 @@ import { messages, sessions } from "../db/schema";
 import type { Session } from "../db/schema";
 import type { MemoryProvider, MemorySession } from "../memory/interface";
 import type { Database } from "../db";
+import type { Inspector, TriggerEvent } from "../proactive/triggers";
 import type { taskQueue } from "./queue";
 
 type DreamingOptions = {
@@ -94,7 +95,8 @@ export async function runDreamingCycle(options: DreamingOptions) {
   return result;
 }
 
-export function startWorkerCron(db: Database, tasks: ReturnType<typeof taskQueue>, dreaming: DreamingOptions) {
+export function startWorkerCron(db: Database, tasks: ReturnType<typeof taskQueue>, dreaming: DreamingOptions,
+  triggers?: { inspectors: readonly Inspector[]; emitTriggerEvent(event: TriggerEvent): Promise<unknown> }) {
   const reconcile = async () => {
     try {
       await tasks.reconcile(db);
@@ -103,7 +105,12 @@ export function startWorkerCron(db: Database, tasks: ReturnType<typeof taskQueue
     }
   };
   void reconcile();
-  const queueCheck = Bun.cron("* * * * *", reconcile);
+  const queueCheck = Bun.cron("* * * * *", async () => {
+    await reconcile();
+    for (const inspect of triggers?.inspectors ?? []) {
+      try { await inspect(triggers!.emitTriggerEvent); } catch { console.warn("trigger_inspector_failed"); }
+    }
+  });
   const maintenance = Bun.cron("0 3 * * *", async () => {
     try {
       console.info("dreaming_finished", await runDreamingCycle(dreaming));

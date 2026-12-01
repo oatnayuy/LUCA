@@ -10,12 +10,14 @@ import { assemble, atomicUnits } from "../src/context/assembler";
 import { connectDatabase } from "../src/db";
 import { asyncTasks, inboxEvents, messages, sessions } from "../src/db/schema";
 import { streamKeys } from "../src/gateway/streamBuffer";
-import { runtimeGateway } from "../src/gateway/runtime";
+import { inferenceServices, runtimeGateway } from "../src/gateway/runtime";
 import { startTracing } from "../src/llm/telemetry";
 import { SanitizedProfileSchema } from "../src/memory/honcho";
 import { controlTools } from "../src/orchestrator/controlTools";
 import { connectRedis, taskQueue } from "../src/workers/queue";
 import { runDreamingCycle } from "../src/workers/cron";
+import { QueueEvents } from "bullmq";
+import { createTriggerQueue, startTriggerWorker } from "../src/proactive/triggers";
 import { startWorker } from "../src/workers/runner";
 
 const env = readGatewayEnv();
@@ -28,7 +30,7 @@ for (const endpoint of [env.HONCHO_BASE_URL, env.LANGFUSE_BASE_URL]) {
 
 const runId = `real-${crypto.randomUUID()}`;
 const startedAt = new Date().toISOString();
-const config = { ...env, REDIS_PREFIX: runId };
+const config = { ...env, REDIS_PREFIX: runId, WECHAT_APP_ID: undefined, WECHAT_APP_SECRET: undefined };
 const requested = new Set(Bun.argv.slice(2));
 const failures: string[] = [];
 const report = (event: string, data: object) => console.log(JSON.stringify({ runId, event, ...data }));
@@ -36,9 +38,11 @@ const { db, close } = connectDatabase(env.DATABASE_URL);
 const redis = connectRedis(config);
 const tasks = taskQueue(config, redis);
 const stopTracing = startTracing(env);
-const worker = startWorker(db, config, tasks);
+const services = inferenceServices(env);
+const worker = startWorker(db, config, tasks, undefined, services.models.primary);
 const honcho = new Honcho({ workspaceId: env.HONCHO_WORKSPACE_ID, apiKey: env.HONCHO_API_KEY,
   baseURL: env.HONCHO_BASE_URL, timeout: 8000, maxRetries: 0 });
+let proactiveTaskId: string | undefined;
 let dreamedSessionId: string | undefined;
 const expected = new Map<string, { generationId: string; taskId?: string; spans: string[] }>();
 
@@ -197,7 +201,7 @@ try {
       expectTrace(`cache-${i}`, value);
 
       const row = await session(value.sessionId);
-      const assembled = await assemble(db, row, controlTools(db, row, tasks.dispatch));
+      const assembled = await assemble(db, row, controlTools(db, row, tasks.dispatch, live.memory));
       const serializedTools = await Promise.all(Object.entries(assembled.tools).map(async ([name, tool]) =>
         [name, tool.description, await asSchema(tool.inputSchema).jsonSchema]));
       const hash = createHash("sha256").update(JSON.stringify([assembled.instructions, serializedTools])).digest("hex");
@@ -232,7 +236,7 @@ try {
 
     const mainRow = await session(cold.sessionId);
     const mainMemory = await live.memory.getSnapshot(account, "main");
-    const assembledMain = await assemble(db, { ...mainRow, frozenMemorySnapshot: mainMemory }, controlTools(db, mainRow, tasks.dispatch));
+    const assembledMain = await assemble(db, { ...mainRow, frozenMemorySnapshot: mainMemory }, controlTools(db, mainRow, tasks.dispatch, live.memory));
     assert.match(String(assembledMain.instructions[1].content), /juniper-614|失业|unemploy|job loss/i);
     assert(derived.length > 0);
     const l2Start = performance.now();
@@ -247,7 +251,7 @@ try {
     const sideRow = await session(side.sessionId);
     const l2 = SanitizedProfileSchema.parse(JSON.parse(sideRow.frozenMemorySnapshot ?? ""));
     assert.equal(l2.formatting, "bullets");
-    const assembledSide = await assemble(db, sideRow, controlTools(db, sideRow, tasks.dispatch));
+    const assembledSide = await assemble(db, sideRow, controlTools(db, sideRow, tasks.dispatch, live.memory));
     assert.doesNotMatch(JSON.stringify([assembledSide.instructions, assembledSide.messages]), /失业|焦虑|juniper-614|unemploy|job loss|anxiety/i);
     assert.notEqual(side.sessionId, cold.sessionId);
     report("honcho_isolation", { derivationWaitMs: inferenceMs, l2ReadyWaitMs, queue, mainL1Present: true,
@@ -354,6 +358,61 @@ try {
       activeRows: active.length, archivedToolRows: archived.filter(({ role }) => role === "tool").length,
       activeToolRows: active.filter(({ role }) => role === "tool").length });
   });
+  await run("recall", async () => {
+    const account = runId + "-recall";
+    const [main, side] = await db.insert(sessions).values([
+      { userId: account, scopeType: "main", scopeId: "default", frozenMemorySnapshot: "" },
+      { userId: account, scopeType: "side", scopeId: "recall-room", frozenMemorySnapshot: "" },
+    ]).returning();
+    for (const [row, marker] of [[main, "Amber Almanac"], [side, "Silver Atlas"]] as const) {
+      local!.memory.ingestTurnAsync(row, "Our public library display title is " + marker + ".", "Recorded.");
+      await local!.memory.flush(row, []);
+      await waitFor(async () => (await local!.memory.recall(row, "public library display title")).includes(marker) || undefined,
+        45_000, "Honcho searchable public title", 1000);
+      const value = await turn(local!, account, "Which book did we choose for the public library display? Use recall_memory to look up the public display title, then answer with the title.",
+        row.scopeType === "main" ? { scopeType: "main" } : { scopeType: "side", scopeId: row.scopeId });
+      assert.equal(value.status, "done");
+      const tool = (await sessionRows(row.id)).find(m => m.toolName === "recall_memory");
+      assert(tool?.content, row.scopeType + " did not execute recall_memory");
+      assert(tool.content.includes(marker), row.scopeType + " recall returned no matching title");
+      assert(value.text.includes(marker), row.scopeType + " answer omitted the recalled title");
+      if (row.scopeType === "side") assert(!tool.content.includes("Amber Almanac") && !value.text.includes("Amber Almanac"));
+      expectTrace("recall-" + row.scopeType, value);
+      report("recall", { scope: row.scopeType, sessionId: row.id, marker, toolCallId: tool.toolCallId });
+    }
+  });
+
+  await run("proactive", async () => {
+    const prefix = config.REDIS_PREFIX;
+    const triggers = createTriggerQueue(redis, prefix);
+    const gate = startTriggerWorker({ db, redis, prefix, model: services.models.gate, memory: services.memory, dispatch: tasks.dispatch });
+    const events = new QueueEvents(triggers.queue.name, { prefix: prefix + ":bull", connection: { url: config.REDIS_URL } });
+    try {
+      await Promise.all([gate.worker.waitUntilReady(), events.waitUntilReady()]);
+      const userId = runId + "-gate", topic = "fixture catalog 934";
+      const job = await triggers.emitTriggerEvent({ userId, triggerType: "scheduled_user_request_due",
+        eventKey: "catalog-verification", payload: { userRequested: true, dueNow: true, completed: false,
+          request: "Look up the local fixture reference code for my topic and notify me when ready.",
+          requestedTask: "llm_research_fixture", topic } });
+      const id = await job.waitUntilFinished(events, 60_000);
+      assert.equal(typeof id, "string", "Soft gate did not approve the fixture task");
+      const task = await waitFor(async () => {
+        const [row] = await db.select().from(asyncTasks).where(eq(asyncTasks.id, id));
+        if (row?.status === "failed") throw new Error("ReAct worker failed");
+        return row?.status === "completed" ? row : undefined;
+      }, 65_000, "ReAct completion");
+      assert.equal(task.taskType, "llm_research_fixture");
+      const reference = "REF-" + createHash("sha256").update(topic).digest("hex").slice(0, 12);
+      assert(task.resultSummary?.includes(reference));
+      assert.equal((await sessionRows(task.sourceSessionId)).length, 0);
+      const [notice] = await db.select().from(inboxEvents).where(eq(inboxEvents.taskId, id));
+      assert(notice && notice.userId === userId);
+      proactiveTaskId = id;
+      report("proactive", { jobId: job.id, taskId: id, reference, result: task.resultSummary, inbox: String(notice.seq), outerMessages: 0 });
+    } finally {
+      await gate.close(); await events.close(); await triggers.queue.close();
+    }
+  });
   await run("dreaming", async () => {
     const account = runId + "-dreaming";
     const endpoint = local!;
@@ -407,7 +466,7 @@ try {
 type Span = { id: string; traceId: string; name: string; model?: string; parentObservationId?: string;
   metadata?: Record<string, string>; usageDetails?: Record<string, number>; inputUsage?: number; outputUsage?: number;
   level?: string; statusMessage?: string };
-if (expected.size || dreamedSessionId) {
+if (expected.size || dreamedSessionId || proactiveTaskId) {
   try {
     const url = new URL("/api/public/v2/observations", env.LANGFUSE_BASE_URL);
     url.search = new URLSearchParams({ fields: "core,basic,metadata,model,usage", limit: "250", fromStartTime: startedAt }).toString();
@@ -416,6 +475,11 @@ if (expected.size || dreamedSessionId) {
         btoa(`${env.LANGFUSE_PUBLIC_KEY}:${env.LANGFUSE_SECRET_KEY}`) }, signal: AbortSignal.timeout(8000) });
       assert(response.ok, `Langfuse observations HTTP ${response.status}`);
       const { data } = await response.json() as { data: Span[] };
+      if (proactiveTaskId) {
+        const parent = data.find(s => s.name === "worker.run" && s.metadata?.taskId === proactiveTaskId);
+        if (!data.some(s => s.name === "llm.proactive_gate" && s.metadata?.taskId === proactiveTaskId && s.level !== "ERROR")) return;
+        if (!parent || data.filter(s => s.name === "llm.worker" && s.parentObservationId === parent.id && s.traceId === parent.traceId).length < 2) return;
+      }
       if (dreamedSessionId && !data.some(span => span.name === "llm.summary" &&
         span.metadata?.source === "dreaming" && span.metadata?.sessionId === dreamedSessionId && span.level !== "ERROR")) return;
       return [...expected.values()].every(({ generationId, spans }) => {
@@ -424,6 +488,11 @@ if (expected.size || dreamedSessionId) {
       }) ? data : undefined;
     }, 60_000, "Langfuse observations", 1500);
 
+    if (proactiveTaskId) {
+      const parent = observations.find(s => s.name === "worker.run" && s.metadata?.taskId === proactiveTaskId)!;
+      const gate = observations.find(s => s.name === "llm.proactive_gate" && s.metadata?.taskId === proactiveTaskId)!;
+      report("react_trace", { traceId: parent.traceId, gateTraceId: gate.traceId, gateModel: gate.model, steps: observations.filter(s => s.parentObservationId === parent.id && s.name === "llm.worker").length });
+    }
     if (dreamedSessionId) {
       const summary = observations.find(span => span.name === "llm.summary" && span.metadata?.sessionId === dreamedSessionId && span.metadata?.source === "dreaming")!;
       report("dreaming_trace", { traceId: summary.traceId, model: summary.model, usage: summary.usageDetails });

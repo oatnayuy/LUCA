@@ -201,9 +201,9 @@ export function createGateway(options: Parameters<typeof createGenerator>[0] & {
     const input = chatInput.safeParse(await c.req.json().catch(() => null));
     if (!input.success) return c.json({ error: "invalid_chat_input" }, 400);
     const { scope: selected, text } = input.data;
-    if (!await options.guardrails.input(text)) return c.json({ error: "input_blocked" }, 422);
-
     const userId = c.get("userId");
+    if (!await options.guardrails.input(text, userId)) return c.json({ error: "input_blocked" }, 422);
+
     const key = { userId, scopeType: selected.scopeType, scopeId: selected.scopeId ?? "default" };
     const [created] = await db.insert(sessions).values(key).onConflictDoNothing({
       target: [sessions.userId, sessions.scopeType, sessions.scopeId],

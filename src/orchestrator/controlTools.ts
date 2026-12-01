@@ -8,6 +8,7 @@ import { asyncTasks } from "../db/schema";
 import type { Session, TaskPayload } from "../db/schema";
 import { finishTask } from "../db/tasks";
 import { untilAborted } from "../llm/abort";
+import type { MemoryProvider } from "../memory/interface";
 import type { TraceParent } from "../llm/telemetry";
 
 export interface TaskDispatch {
@@ -26,6 +27,7 @@ export function controlTools(
   db: Database,
   owner: Session,
   dispatch: TaskDispatch,
+  memory: Pick<MemoryProvider, "recall">,
   allowPing = false,
   write = <T>(run: (tx: DbTransaction) => Promise<T>) => db.transaction(run),
   parentSpanContext?: TraceParent,
@@ -42,6 +44,14 @@ export function controlTools(
   }
 
   return {
+    recall_memory: tool({
+      description: "Search long-term memory available to this conversation for relevant history.",
+      inputSchema: z.object({ query: z.string().trim().min(1).max(500) }),
+      async execute({ query }, { abortSignal }) {
+        if (!reserve(abortSignal)) return { status: "tool_budget_exceeded" };
+        return untrusted(await memory.recall(owner, query));
+      },
+    }),
     dispatch_async_task: tool({
       description: "Queue long-running work. Available task types: " + dispatch.types.join(", "),
       inputSchema: z.object({ taskType: z.string().max(100), title: z.string().trim().min(1).max(160), payload }),

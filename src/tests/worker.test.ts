@@ -18,8 +18,9 @@ test("BullMQ runs replacement work, records timeouts, and leaves cancelled work 
   const tasks = taskQueue(env, redis);
   let runner = startWorker(db, env, tasks);
 
+  const memory = { async recall() { return ""; } };
   const submit = async () => {
-    const result = await controlTools(db, session, tasks.dispatch).dispatch_async_task.execute!(
+    const result = await controlTools(db, session, tasks.dispatch, memory).dispatch_async_task.execute!(
       { taskType: "mock_slow_research", title: "Research", payload: { topic: "original" } },
       { toolCallId: crypto.randomUUID(), messages: [], context: {} },
     );
@@ -41,9 +42,9 @@ test("BullMQ runs replacement work, records timeouts, and leaves cancelled work 
     const cancelled = await submit();
     await wait(cancelled, "running");
 
-    const controls = controlTools(db, session, tasks.dispatch);
+    const controls = controlTools(db, session, tasks.dispatch, memory);
     const options = { toolCallId: "control", messages: [], context: {} };
-    expect(Object.keys(controls).sort()).toEqual(["cancel_async_task", "dispatch_async_task", "get_task_status"]);
+    expect(Object.keys(controls).sort()).toEqual(["cancel_async_task", "dispatch_async_task", "get_task_status", "recall_memory"]);
     await controls.cancel_async_task.execute!({ taskId: cancelled }, options);
 
     const replacement = await controls.dispatch_async_task.execute!({ taskType: "mock_slow_research",

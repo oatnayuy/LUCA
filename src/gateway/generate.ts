@@ -126,7 +126,7 @@ export function createGenerator(options: {
       }
 
       job.signal.throwIfAborted();
-      const tools = controlTools(db, session, options.dispatch, options.allowPing, (run) => write(async (tx) => {
+      const tools = controlTools(db, session, options.dispatch, memory, options.allowPing, (run) => write(async (tx) => {
         job.signal.throwIfAborted();
         return run(tx);
       }), parent);
@@ -149,10 +149,11 @@ export function createGenerator(options: {
       }
 
       job.signal.throwIfAborted();
+      const userId = session.userId;
       let persistedRows = 0;
       const rows = await orchestrate(routeStream(options.models.primary, options.models.fallback, metadata, { parentSpanContext: parent }),
         context, session.id, job.signal, async (text) => {
-          const allowed = await untilAborted(Promise.resolve(options.guardrails.output(text, emitted)), job.signal);
+          const allowed = await untilAborted(Promise.resolve(options.guardrails.output(text, emitted, userId)), job.signal);
           if (!allowed) {
             outputBlocked = true;
             throw new Error("Output blocked");

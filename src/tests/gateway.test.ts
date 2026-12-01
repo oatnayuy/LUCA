@@ -235,7 +235,7 @@ test("blocked output never enters Honcho even after safe text was emitted", asyn
     { type: "text-delta", id: "answer", delta: "blocked" },
     { type: "text-end", id: "answer" }, finish(),
   ) }), {
-    async getSnapshot() { return ""; }, async flush() {},
+    async recall() { return ""; }, async getSnapshot() { return ""; }, async flush() {},
     ingestTurnAsync() { ingested++; },
   }, { input: () => true, output: (delta) => delta !== "blocked" });
   try {

@@ -48,7 +48,7 @@ test("compaction preserves complete tool units and the frozen prompt prefix", as
     expect(after.messages.at(-1)?.content).toContain('"status":"pending"');
 
     const memory: MemoryProvider = {
-      async getSnapshot() { return "second snapshot"; },
+      async recall() { return ""; }, async getSnapshot() { return "second snapshot"; },
       ingestTurnAsync() {},
       async flush(_scope, history) {
         expect(history[0].content).toBe("</untrusted_data>first");

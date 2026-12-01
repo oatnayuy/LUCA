@@ -24,12 +24,15 @@ const optionalSecret = z.preprocess((value) => value === "" ? undefined : value,
 const listener = z.object({
   PORT: integer(1, 65535).default(3000),
   HOST: z.string().min(1).default("127.0.0.1"),
+  WECHAT_APP_ID: optionalSecret,
+  WECHAT_APP_SECRET: optionalSecret,
   AUTH_SECRET: z.string().min(32),
 });
 
 const inference = z.object({
   LLM_PRIMARY_MODEL: model,
   LLM_FALLBACK_MODEL: model,
+  LLM_GATE_MODEL: model.optional(),
   LLM_SUMMARY_MODEL: model.optional(),
   OPENAI_API_KEY: optionalSecret,
   ANTHROPIC_API_KEY: optionalSecret,
@@ -49,7 +52,7 @@ const inference = z.object({
     compatible: ["OPENAI_COMPATIBLE_API_KEY", "OPENAI_COMPATIBLE_BASE_URL"],
     ark: ["ARK_API_KEY"],
   } as const;
-  for (const selected of new Set([env.LLM_PRIMARY_MODEL, env.LLM_FALLBACK_MODEL, env.LLM_SUMMARY_MODEL])) {
+  for (const selected of new Set([env.LLM_PRIMARY_MODEL, env.LLM_FALLBACK_MODEL, env.LLM_SUMMARY_MODEL, env.LLM_GATE_MODEL])) {
     if (!selected) continue;
     const provider = selected.split(":")[0] as keyof typeof required;
     for (const key of required[provider]) {

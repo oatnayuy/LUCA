@@ -13,7 +13,7 @@ const authSecret = "local-integration-test-only-secret-lucabot";
 export const main = { scopeType: "main" } as const;
 
 export async function gatewayFixture(model: ModelV4, memory: MemoryProvider = {
-  async getSnapshot() { return ""; },
+  async recall() { return ""; }, async getSnapshot() { return ""; },
   ingestTurnAsync() {},
   async flush() {},
 }, filters: Guardrails = guardrails, debounceMs?: number) {

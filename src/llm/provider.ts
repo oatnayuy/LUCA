@@ -44,18 +44,19 @@ export function createModels(env: WorkerEnv) {
     }
   };
   return {
+    gate: select(env.LLM_GATE_MODEL ?? env.LLM_PRIMARY_MODEL),
     primary: select(env.LLM_PRIMARY_MODEL),
     fallback: select(env.LLM_FALLBACK_MODEL),
     summary: select(env.LLM_SUMMARY_MODEL ?? env.LLM_FALLBACK_MODEL),
   };
 }
 
-export function measureSummary(model: ModelV4, metadata: TraceMetadata, parentSpanContext?: TraceParent): ModelV4 {
+export function measureGeneration(model: ModelV4, name: string, metadata: TraceMetadata, parentSpanContext?: TraceParent): ModelV4 {
   return wrapLanguageModel({
     model,
     middleware: {
       async wrapGenerate({ doGenerate }) {
-        const span = startObservation("llm.summary", { model: model.modelId, metadata }, { asType: "generation", parentSpanContext });
+        const span = startObservation(name, { model: model.modelId, metadata }, { asType: "generation", parentSpanContext });
         try {
           const result = await doGenerate();
           span.update({ usageDetails: usageDetails(result.usage) });

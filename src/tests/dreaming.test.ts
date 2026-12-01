@@ -25,7 +25,7 @@ test("Dreaming refreshes active main profiles and only commits still-idle, half-
   const options = {
     db: f.db, redis: f.redis, prefix: f.env.REDIS_PREFIX, userIds: [idle.userId, recent.userId], now,
     threshold: 1001, keepRecentTokens: 1,
-    memory: { async getSnapshot() { return "refreshed"; }, ingestTurnAsync() {}, async flush() {},
+    memory: { async recall() { return ""; }, async getSnapshot() { return "refreshed"; }, ingestTurnAsync() {}, async flush() {},
       async refreshProfile(s: { id: string }) { refreshed.push(s.id); } },
     summarize: () => async () => {
       calls++;

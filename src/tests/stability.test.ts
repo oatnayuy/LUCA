@@ -99,7 +99,7 @@ test("injected ledger and input delimiters stay escaped and a rejected second ch
   const f = await gatewayFixture(new MockLanguageModelV4({ doStream: modelStream(
     { type: "text-start", id: "a" }, ...["safe", "blocked", "later"].map(delta => ({ type: "text-delta" as const, id: "a", delta })),
     { type: "text-end", id: "a" }, finish(),
-  ) }), { async getSnapshot() { return ""; }, async flush() {}, ingestTurnAsync() { ingest++; } },
+  ) }), { async recall() { return ""; }, async getSnapshot() { return ""; }, async flush() {}, ingestTurnAsync() { ingest++; } },
   { input: () => true, output(delta) { seen.push(delta); return delta !== "blocked"; } });
   try {
     const [session] = await f.db.insert(sessions).values({ userId: f.userId, scopeType: "main", scopeId: "default" }).returning();

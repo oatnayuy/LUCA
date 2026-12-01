@@ -62,6 +62,13 @@ curl -N http://127.0.0.1:3000/chat/stream \
 - 任务终态与信箱事件同事务提交。Redis Pub/Sub 唤醒在线客户端，轮询补偿丢失的通知。Worker 每分钟重新协调 PostgreSQL 中已登记的未终结任务。
 - `src/gateway/guardrails.ts` 暴露输入和输出检查钩子。默认拒绝 NUL 字符。Langfuse 记录生成、用量、缓存命中量、网关与 Worker 状态及关联 ID。
 
+## 通用扩展接口
+
+- `recall_memory({query})` 和派单工具共用每轮两次的调用预算。Main 查询用户 Peer 的历史和结论。Side 只查询自己的 Honcho session，结果再次按 session ID 过滤。召回限时 3 秒，最多返回 2,000 个字符。`createHonchoMemory` 的第二个参数可注入受信的 `{schema, prompt}`，发布和读取 L2 使用同一份白名单。
+- 在 Worker 注册表中给任务声明 payload schema，通过 `createLlmWorkerHandler({model, skillInstructions, tools})` 实现推理。最后一步留给摘要。当前演示类型 `llm_research_fixture` 接受 `{topic}`，通过本地工具得到引用码。内侧工具没有外侧聊天控制工具的权限。
+- 通过 `createTriggerQueue(redis, prefix).emitTriggerEvent({userId, triggerType, eventKey, payload, quietHours})` 发布内部事件。每个用户的 eventKey 作为 BullMQ 的 Redis 作业幂等键，已完成和失败作业保留七天。免打扰窗口接受例如 `{start: "23:00", end: "08:00", timeZone: "Asia/Shanghai"}`，按当地时间左闭右开。Worker 启动时可注入 `isOptedOut`；分钟巡检插槽默认空，可注册接收 emit 函数的 Inspector。通过软 Gate 的任务沿用 Main 的任务表和信箱。默认冷却六小时，`LLM_GATE_MODEL` 可单独选择廉价模型。
+- 配齐 `WECHAT_APP_ID` 和 `WECHAT_APP_SECRET` 后，网关会将聊天输入与待输出片段发往微信 v2 文本审核。默认用已认证的 JWT `sub` 作为该 App 的 OpenID。使用内部用户 ID 的部署可在装配适配器时注入 `resolveOpenId`。本地护栏先执行，微信判为违规或需要复核时阻止输出，接口超时或不可用时采用本地护栏结果。未启用适配器的部署仅运行本地护栏。
+
 ## 验收
 
 ```sh
@@ -79,6 +86,7 @@ bun run smoke:real
 bun run smoke:real 2 5
 bun run smoke:real fallback
 bun run smoke:real dreaming
+bun run smoke:real recall proactive
 ```
 
 验收日志提供生成、任务、Langfuse Trace ID 和 token 用量。测试会话和 Trace 会留在本地服务以供核验。已有的 `bun test` 独立运行，不使用方舟密钥或本地 Honcho、Langfuse。

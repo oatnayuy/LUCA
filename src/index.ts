@@ -11,7 +11,7 @@ const redis = connectRedis(env);
 const tasks = taskQueue(env, redis);
 await tasks.queue.waitUntilReady();
 
-const { gateway } = runtimeGateway(env, db, redis, tasks.dispatch);
+const { gateway, memory } = runtimeGateway(env, db, redis, tasks.dispatch);
 
 const server = Bun.serve({ hostname: env.HOST, port: env.PORT, fetch: gateway.app.fetch, idleTimeout: 30 });
 console.info("gateway_ready", { port: server.port });
@@ -19,6 +19,7 @@ console.info("gateway_ready", { port: server.port });
 async function shutdown() {
   await server.stop(true);
   await gateway.close();
+  await memory.drain();
   await tasks.queue.close();
   redis.disconnect();
   await Promise.all([close(), stopTracing()]);

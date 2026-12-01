@@ -16,7 +16,7 @@ export async function gatewayFixture(model: ModelV4, memory: MemoryProvider = {
   async getSnapshot() { return ""; },
   ingestTurnAsync() {},
   async flush() {},
-}, filters: Guardrails = guardrails) {
+}, filters: Guardrails = guardrails, debounceMs?: number) {
   const env = {
     REDIS_URL: process.env.TEST_REDIS_URL ?? "redis://127.0.0.1:16391",
     REDIS_PREFIX: `test-${crypto.randomUUID()}`,
@@ -32,7 +32,7 @@ export async function gatewayFixture(model: ModelV4, memory: MemoryProvider = {
     const gateway = createGateway({
       db, redis, prefix: env.REDIS_PREFIX, memory, models: { primary: model, fallback: model },
       summarize: () => async () => "Summary",
-      threshold: 80_000, keepRecentTokens: 20_000, dispatch: tasks.dispatch, guardrails: filters, allowPing: true, authSecret,
+      threshold: 80_000, keepRecentTokens: 20_000, dispatch: tasks.dispatch, guardrails: filters, allowPing: true, authSecret, debounceMs,
     });
     const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: gateway.app.fetch });
     servers.push({ gateway, server });

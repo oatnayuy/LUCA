@@ -4,7 +4,7 @@ import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { APICallError, wrapLanguageModel } from "ai";
 import type { LanguageModel } from "ai";
 import { startObservation } from "@langfuse/tracing";
-import type { GatewayEnv } from "../config/env";
+import type { WorkerEnv } from "../config/env";
 import { untilAborted } from "./abort";
 import type { TraceParent } from "./telemetry";
 
@@ -23,7 +23,7 @@ function compatibleBody(body: Record<string, any>) {
   };
 }
 
-export function createModels(env: GatewayEnv) {
+export function createModels(env: WorkerEnv) {
   const select = (spec: string): ModelV4 => {
     const colon = spec.indexOf(":");
     const name = spec.slice(colon + 1);

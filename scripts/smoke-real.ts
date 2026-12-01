@@ -15,6 +15,7 @@ import { startTracing } from "../src/llm/telemetry";
 import { SanitizedProfileSchema } from "../src/memory/honcho";
 import { controlTools } from "../src/orchestrator/controlTools";
 import { connectRedis, taskQueue } from "../src/workers/queue";
+import { runDreamingCycle } from "../src/workers/cron";
 import { startWorker } from "../src/workers/runner";
 
 const env = readGatewayEnv();
@@ -38,17 +39,18 @@ const stopTracing = startTracing(env);
 const worker = startWorker(db, config, tasks);
 const honcho = new Honcho({ workspaceId: env.HONCHO_WORKSPACE_ID, apiKey: env.HONCHO_API_KEY,
   baseURL: env.HONCHO_BASE_URL, timeout: 8000, maxRetries: 0 });
+let dreamedSessionId: string | undefined;
 const expected = new Map<string, { generationId: string; taskId?: string; spans: string[] }>();
 
 report("start", { startedAt, primary: env.LLM_PRIMARY_MODEL, fallback: env.LLM_FALLBACK_MODEL,
   summary: env.LLM_SUMMARY_MODEL ?? env.LLM_FALLBACK_MODEL, honcho: env.HONCHO_BASE_URL, langfuse: env.LANGFUSE_BASE_URL });
 
 function gateway(overrides: Partial<GatewayEnv> = {}) {
-  const { gateway, memory } = runtimeGateway({ ...config, ...overrides }, db, redis, tasks.dispatch);
+  const { gateway, memory, summarize } = runtimeGateway({ ...config, ...overrides }, db, redis, tasks.dispatch);
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 30, fetch: gateway.app.fetch });
   return {
-    url: server.url, memory,
-    async stop() { await server.stop(true); await gateway.close(); },
+    url: server.url, memory, summarize,
+    async stop() { await server.stop(true); await gateway.close(); await memory.drain(); },
   };
 }
 type Gateway = ReturnType<typeof gateway>;
@@ -352,6 +354,48 @@ try {
       activeRows: active.length, archivedToolRows: archived.filter(({ role }) => role === "tool").length,
       activeToolRows: active.filter(({ role }) => role === "tool").length });
   });
+  await run("dreaming", async () => {
+    const account = runId + "-dreaming";
+    const endpoint = local!;
+    const cold = await turn(endpoint, account, "我是测试读者 juniper-739。我的沟通偏好是中性语气、简洁回答、使用项目符号。请只回复 OK。");
+    assert.equal(cold.status, "done");
+    const next = await turn(endpoint, account, "记住上条沟通偏好。只回复 OK。");
+    assert.equal(next.status, "done");
+    await endpoint.memory.drain();
+    await waitFor(async () => (await endpoint.memory.getSnapshot(account, "main")).includes("juniper-739") || undefined,
+      60_000, "Dreaming main memory derivation", 700);
+    const before = await session(cold.sessionId);
+    const threshold = Math.ceil(before.lastEstimatedTokens * 1.5);
+    const hash = createHash("sha256").update(account).digest("hex");
+    const peer = await honcho.peer("profile-" + hash);
+    const profileSession = "public-profile-" + hash;
+    await peer.conclusions.create({ content: JSON.stringify({ tone: "formal", detail: "detailed", formatting: "paragraphs" }),
+      sessionId: profileSession });
+    const profilesBefore = await peer.conclusions.list({ session: profileSession });
+    assert(profilesBefore.total > 1, "Expected conflicting conclusions before Dreaming");
+    const callbacks: string[] = [];
+    const outcome = await runDreamingCycle({ db, redis, prefix: runId, memory: endpoint.memory, summarize: endpoint.summarize,
+      threshold, keepRecentTokens: 1, userIds: [account], now: new Date(Date.now() + 5 * 3_600_000),
+      async onUserDreamed(id) { callbacks.push(id); } });
+    assert.deepEqual(outcome, { profilesRefreshed: 1, compacted: 1, busy: 0, failed: 0 });
+    assert.deepEqual(callbacks, [account]);
+    const after = await session(before.id);
+    assert.match(after.compactionSummary ?? "", /已完成事项与关键结论/);
+    assert.match(after.frozenMemorySnapshot ?? "", /juniper-739/);
+    const profiles = await peer.conclusions.list({ session: profileSession });
+    assert.equal(profiles.total, 1);
+    const l2 = SanitizedProfileSchema.parse(JSON.parse(await endpoint.memory.getSnapshot(account, "side")));
+    assert.deepEqual(l2, JSON.parse(profiles.items[0].content));
+    assert.equal(l2.formatting, "bullets");
+    const rows = await sessionRows(before.id);
+    atomicUnits(rows.filter(row => row.isCompacted));
+    atomicUnits(rows.filter(row => !row.isCompacted));
+    dreamedSessionId = after.id;
+    report("dreaming", { ...outcome, sessionId: after.id, threshold, tokensBefore: before.lastEstimatedTokens,
+      summaryChars: after.compactionSummary!.length, snapshotChars: after.frozenMemorySnapshot!.length,
+      profilesBefore: profilesBefore.total, profileCount: profiles.total, l2, archivedRows: rows.filter(row => row.isCompacted).length });
+  });
+
 } finally {
   await local?.stop();
   await worker.close();
@@ -363,7 +407,7 @@ try {
 type Span = { id: string; traceId: string; name: string; model?: string; parentObservationId?: string;
   metadata?: Record<string, string>; usageDetails?: Record<string, number>; inputUsage?: number; outputUsage?: number;
   level?: string; statusMessage?: string };
-if (expected.size) {
+if (expected.size || dreamedSessionId) {
   try {
     const url = new URL("/api/public/v2/observations", env.LANGFUSE_BASE_URL);
     url.search = new URLSearchParams({ fields: "core,basic,metadata,model,usage", limit: "250", fromStartTime: startedAt }).toString();
@@ -372,12 +416,18 @@ if (expected.size) {
         btoa(`${env.LANGFUSE_PUBLIC_KEY}:${env.LANGFUSE_SECRET_KEY}`) }, signal: AbortSignal.timeout(8000) });
       assert(response.ok, `Langfuse observations HTTP ${response.status}`);
       const { data } = await response.json() as { data: Span[] };
+      if (dreamedSessionId && !data.some(span => span.name === "llm.summary" &&
+        span.metadata?.source === "dreaming" && span.metadata?.sessionId === dreamedSessionId && span.level !== "ERROR")) return;
       return [...expected.values()].every(({ generationId, spans }) => {
         const root = data.find((span) => span.name === "gateway.turn" && span.metadata?.generationId === generationId);
         return root && spans.every((name) => data.some((span) => span.traceId === root.traceId && span.name === name));
       }) ? data : undefined;
     }, 60_000, "Langfuse observations", 1500);
 
+    if (dreamedSessionId) {
+      const summary = observations.find(span => span.name === "llm.summary" && span.metadata?.sessionId === dreamedSessionId && span.metadata?.source === "dreaming")!;
+      report("dreaming_trace", { traceId: summary.traceId, model: summary.model, usage: summary.usageDetails });
+    }
     for (const [label, record] of expected) {
       const root = observations.find((span) => span.name === "gateway.turn" && span.metadata?.generationId === record.generationId)!;
       const spans = observations.filter((span) => span.traceId === root.traceId);

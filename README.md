@@ -57,7 +57,8 @@ curl -N http://127.0.0.1:3000/chat/stream \
 
 - 时间和同会话任务账本随用户消息写入 PostgreSQL，时间以 UTC 分钟保存。压缩时以完整工具调用及结果为单位归档，并刷新冻结快照。
 - Honcho 主线读取个人 Peer 的画像和表征。Side 通过专用 Peer 和会话白名单读取 L2，并在本地用枚举校验语气、详略和格式。每个 side 的历史写入独立 Peer，关闭该会话的推导。Honcho 启动快照限时 1.6 秒，读取失败时本压缩周期使用空快照。
-- Worker 注册表自带默认五秒的 `mock_slow_research`，验收可传入 5 至 10 秒的 `durationSeconds`。新增处理器时为 payload 定义 Zod schema，通过 `context.step` 读取最新参数并检查取消。任务处理器应遵守 AbortSignal，并用任务 ID 保护外部副作用的幂等性。
+- Worker 注册表自带默认五秒的 `mock_slow_research`，验收可传入 5 至 10 秒的 `durationSeconds`。新增处理器时为 payload 定义 Zod schema，通过 `context.step` 检查取消并使用派单时的参数。如果用户更改条件，主线先取消旧任务，再用完整新条件重新派单。任务处理器应遵守 AbortSignal，并用任务 ID 保护外部副作用的幂等性。
+- Worker 每日 03:00 运行 `runDreamingCycle`。它重整最近 24 小时发过主线消息的用户画像，保留最新有效的脱敏结论；空闲超过 4 小时且估算 token 超过阈值一半的主线会话可提前压缩。提交时复查生成租约和待处理消息，聊天优先。
 - 任务终态与信箱事件同事务提交。Redis Pub/Sub 唤醒在线客户端，轮询补偿丢失的通知。Worker 每分钟重新协调 PostgreSQL 中已登记的未终结任务。
 - `src/gateway/guardrails.ts` 暴露输入和输出检查钩子。默认拒绝 NUL 字符。Langfuse 记录生成、用量、缓存命中量、网关与 Worker 状态及关联 ID。
 
@@ -77,6 +78,7 @@ bun test
 bun run smoke:real
 bun run smoke:real 2 5
 bun run smoke:real fallback
+bun run smoke:real dreaming
 ```
 
 验收日志提供生成、任务、Langfuse Trace ID 和 token 用量。测试会话和 Trace 会留在本地服务以供核验。已有的 `bun test` 独立运行，不使用方舟密钥或本地 Honcho、Langfuse。

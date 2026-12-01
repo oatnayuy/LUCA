@@ -178,11 +178,11 @@ export function createGenerator(options: {
         status = stored;
         return status;
       }
-      if (!job.signal.aborted) {
+      if (!job.signal.aborted && !outputBlocked) {
         observation.update({ level: "ERROR", statusMessage: "Generation failed" });
         console.error("generation_failed", metadata);
       }
-      status = job.signal.aborted ? "interrupted" : "failed";
+      status = job.signal.aborted || outputBlocked ? "interrupted" : "failed";
       return status;
     } finally {
       if (storedInput && session && !job.recovering && !outputBlocked &&

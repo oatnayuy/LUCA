@@ -88,10 +88,10 @@ function taskSignals(redis: Redis, prefix: string) {
 
 type Auth = { Variables: { userId: string } };
 
-export function createGateway(options: Parameters<typeof createGenerator>[0] & { authSecret: string }) {
+export function createGateway(options: Parameters<typeof createGenerator>[0] & { authSecret: string; debounceMs?: number }) {
   const { db, prefix, redis } = options;
   const { generate, warmSnapshot } = createGenerator(options);
-  const debounce = createDebouncer(redis, prefix, generate);
+  const debounce = createDebouncer(redis, prefix, generate, options.debounceMs);
   const signals = taskSignals(redis, prefix);
   const app = new Hono<Auth>();
   app.use("*", async (c, next) => {

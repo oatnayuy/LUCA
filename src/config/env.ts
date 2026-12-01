@@ -21,10 +21,13 @@ const core = z.object({
 
 const optionalSecret = z.preprocess((value) => value === "" ? undefined : value, z.string().min(1).optional());
 
-const gateway = z.object({
+const listener = z.object({
   PORT: integer(1, 65535).default(3000),
   HOST: z.string().min(1).default("127.0.0.1"),
   AUTH_SECRET: z.string().min(32),
+});
+
+const inference = z.object({
   LLM_PRIMARY_MODEL: model,
   LLM_FALLBACK_MODEL: model,
   LLM_SUMMARY_MODEL: model.optional(),
@@ -59,6 +62,8 @@ const gateway = z.object({
 });
 
 export const readCoreEnv = () => core.parse(process.env);
-export const readGatewayEnv = () => ({ ...readCoreEnv(), ...gateway.parse({ ...process.env, ARK_API_KEY: process.env.ARK_API_KEY || process.env.API_KEY }) });
+export const readWorkerEnv = () => ({ ...readCoreEnv(), ...inference.parse({ ...process.env, ARK_API_KEY: process.env.ARK_API_KEY || process.env.API_KEY }) });
+export const readGatewayEnv = () => ({ ...readWorkerEnv(), ...listener.parse(process.env) });
+export type WorkerEnv = ReturnType<typeof readWorkerEnv>;
 export type GatewayEnv = ReturnType<typeof readGatewayEnv>;
 export type CoreEnv = ReturnType<typeof readCoreEnv>;

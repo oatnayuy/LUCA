@@ -6,7 +6,7 @@ import { controlTools } from "../orchestrator/controlTools";
 import { connectRedis, taskQueue } from "../workers/queue";
 import { startWorker } from "../workers/runner";
 
-test("BullMQ runs patched work, records timeouts, and leaves cancelled work cancelled", async () => {
+test("BullMQ runs replacement work, records timeouts, and leaves cancelled work cancelled", async () => {
   const env = {
     REDIS_URL: process.env.TEST_REDIS_URL ?? "redis://127.0.0.1:16391",
     REDIS_PREFIX: `test-${crypto.randomUUID()}`,
@@ -38,16 +38,18 @@ test("BullMQ runs patched work, records timeouts, and leaves cancelled work canc
 
   try {
     await runner.worker.waitUntilReady();
-    const patched = await submit();
     const cancelled = await submit();
     await wait(cancelled, "running");
 
     const controls = controlTools(db, session, tasks.dispatch);
     const options = { toolCallId: "control", messages: [], context: {} };
-    await controls.update_async_task.execute!({ taskId: patched, patchPayload: { topic: "revised" } }, options);
+    expect(Object.keys(controls).sort()).toEqual(["cancel_async_task", "dispatch_async_task", "get_task_status"]);
     await controls.cancel_async_task.execute!({ taskId: cancelled }, options);
 
-    expect((await wait(patched, "completed")).resultSummary).toBe("Mock research complete: revised");
+    const replacement = await controls.dispatch_async_task.execute!({ taskType: "mock_slow_research",
+      title: "Revised research", payload: { topic: "revised" } }, options);
+    if (!("taskId" in replacement) || !replacement.taskId) throw new Error("Replacement dispatch failed");
+    expect((await wait(replacement.taskId, "completed")).resultSummary).toBe("Mock research complete: revised");
     expect((await wait(cancelled, "cancelled")).resultSummary).toBeNull();
     await runner.close();
 

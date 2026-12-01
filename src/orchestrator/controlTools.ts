@@ -1,5 +1,5 @@
 import { startObservation } from "@langfuse/tracing";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { tool } from "ai";
 import { z } from "zod";
 import { untrusted } from "../context/untrusted";
@@ -75,23 +75,6 @@ export function controlTools(
         return row
           ? { status: row.status, resultSummary: row.resultSummary === null ? null : untrusted(row.resultSummary) }
           : { status: "not_found", resultSummary: null };
-      },
-    }),
-    update_async_task: tool({
-      description: "Merge a patch into the payload of a pending or running task in this conversation.",
-      inputSchema: z.object({ taskId, patchPayload: payload }),
-      async execute(input, { abortSignal }) {
-        if (!reserve(abortSignal)) return { status: "tool_budget_exceeded" };
-        return write(async (tx) => {
-          const [row] = await tx.select().from(asyncTasks).where(and(
-            access(input.taskId), inArray(asyncTasks.status, ["pending", "running"]),
-          )).for("update");
-          if (!row) return { status: "not_editable" };
-          const merged = { ...row.payload, ...input.patchPayload };
-          if (!payload.safeParse(merged).success || !dispatch.validate(row.taskType, merged)) return { status: "invalid_task" };
-          await tx.update(asyncTasks).set({ payload: merged, updatedAt: sql`now()` }).where(access(input.taskId));
-          return { status: row.status };
-        });
       },
     }),
     cancel_async_task: tool({

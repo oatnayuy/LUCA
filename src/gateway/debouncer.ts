@@ -2,7 +2,6 @@ import type Redis from "ioredis";
 import { replaySeconds, streamKeys } from "./streamBuffer";
 import type { Terminal } from "./streamBuffer";
 
-const debounceMs = 1200;
 const leaseMs = 10_000;
 const concurrency = 32;
 const clock = "local t = redis.call('TIME'); local now = t[1] * 1000 + math.floor(t[2] / 1000); ";
@@ -81,14 +80,17 @@ export type Generation = {
   delta(text: string): Promise<void>;
 };
 
-export function createDebouncer(redis: Redis, prefix: string, generate: (job: Generation) => Promise<Terminal>) {
+export function generationKeys(prefix: string, sessionId: string) {
+  return {
+    pending: `${prefix}:pending:${sessionId}`, list: `${prefix}:debounce:${sessionId}`,
+    lease: `${prefix}:lease:${sessionId}`, processing: `${prefix}:processing:${sessionId}`,
+  };
+}
+
+export function createDebouncer(redis: Redis, prefix: string, generate: (job: Generation) => Promise<Terminal>, debounceMs = 1200) {
   const due = `${prefix}:debounce:due`;
   const running = `${prefix}:debounce:running`;
   const batchPrefix = `${prefix}:batch:`;
-  const pending = (sessionId: string) => `${prefix}:pending:${sessionId}`;
-  const list = (sessionId: string) => `${prefix}:debounce:${sessionId}`;
-  const lease = (sessionId: string) => `${prefix}:lease:${sessionId}`;
-  const processing = (sessionId: string) => `${prefix}:processing:${sessionId}`;
   const active = new Map<string, { token: string; controller: AbortController; work?: Promise<void> }>();
   let checking = false;
   let stopped = false;
@@ -99,11 +101,10 @@ export function createDebouncer(redis: Redis, prefix: string, generate: (job: Ge
     const controller = new AbortController();
     const local = { token, controller, work: undefined as Promise<void> | undefined };
     active.set(sessionId, local);
-    const leaseKey = lease(sessionId);
-    const processingKey = processing(sessionId);
+    const { lease: leaseKey, processing: processingKey, pending, list } = generationKeys(prefix, sessionId);
     try {
       const result = await redis.eval(claim, 6,
-        leaseKey, processingKey, pending(sessionId), list(sessionId), due, running,
+        leaseKey, processingKey, pending, list, due, running,
         sessionId, token, leaseMs, replaySeconds, batchPrefix,
       ) as [string, 0 | 1, string[]] | null;
       if (!result) return;
@@ -137,7 +138,7 @@ export function createDebouncer(redis: Redis, prefix: string, generate: (job: Ge
       const pulse = redis.pipeline();
       const sessionIds = [...active.keys()];
       for (const id of sessionIds) {
-        pulse.eval(heartbeat, 3, lease(id), due, running, id, active.get(id)!.token, leaseMs);
+        pulse.eval(heartbeat, 3, generationKeys(prefix, id).lease, due, running, id, active.get(id)!.token, leaseMs);
       }
       const [ready, stale] = await redis.eval(clock + `
 return {
@@ -170,7 +171,8 @@ return {
   return {
     async submit(sessionId: string, userId: string, text: string) {
       const id = crypto.randomUUID();
-      return redis.eval(submit, 4, pending(sessionId), list(sessionId), due, streamKeys(prefix, id).meta,
+      const { pending, list } = generationKeys(prefix, sessionId);
+      return redis.eval(submit, 4, pending, list, due, streamKeys(prefix, id).meta,
         sessionId, id, userId, text, replaySeconds, debounceMs) as Promise<string | null>;
     },
     async close() {

@@ -82,6 +82,8 @@ test("Honcho v3 adapter exposes private memory only to main and isolates side hi
     }
 
     const mainId = await chat(main, "Main conversation");
+    await memory.drain();
+    const listsBeforeSide = sideCalls.length;
     const sideA = await chat({ scopeType: "side", scopeId: "room-a" }, unsafeSide);
     const sideB = await chat({ scopeType: "side", scopeId: "room-b" }, "Side B input");
     malicious = true;
@@ -95,7 +97,7 @@ test("Honcho v3 adapter exposes private memory only to main and isolates side hi
     expect(sideBPrompt).toContain("bullets");
     expect(sideBPrompt).not.toContain(unsafeSide);
     expect(sideCPrompt).not.toContain("bullets");
-    expect(sideCalls).toHaveLength(3);
+    expect(sideCalls.length - listsBeforeSide).toBe(3);
     for (const { observer, observed, session, request } of sideCalls) {
       expect(observer).toStartWith("profile-");
       expect(observed).toBe(observer);
@@ -113,6 +115,7 @@ test("Honcho v3 adapter exposes private memory only to main and isolates side hi
     expect((await fixture.db.select().from(sessions).where(eq(sessions.userId, fixture.userId)))).toHaveLength(4);
   } finally {
     await fixture.close();
+    await memory.drain();
     await honchoServer.stop(true);
   }
 }, 12_000);
@@ -149,6 +152,66 @@ test("Honcho snapshots tolerate missing profiles and timeouts, and flush does no
     mode = "timeout";
     for (const type of ["main", "side"] as const) expect(await memory.getSnapshot("slow", type)).toBe("");
   } finally {
+    await server.stop(true);
+  }
+});
+
+test("slow or failed profile inference leaves raw writes independent and repeated profiles converge", async () => {
+  const scope = { userId: "fixture", id: crypto.randomUUID(), scopeType: "main" as const };
+  const current = JSON.stringify({ tone: "neutral", detail: "concise", formatting: "bullets" });
+  const former = JSON.stringify({ tone: "formal", detail: "detailed", formatting: "paragraphs" });
+  let entries = [{ id: "broken", content: "not a profile" }, { id: "older", content: former }];
+  let chats = 0, appended = 0, creates = 0;
+  const started = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+    const path = new URL(request.url).pathname;
+    const body = request.method === "POST" ? await request.json() : {};
+    if (path.endsWith("/messages")) {
+      appended += body.messages.length;
+      return Response.json(body.messages);
+    }
+    if (path.endsWith("/chat")) {
+      expect(body.session_id).toBe(scope.id);
+      if (++chats === 1) {
+        started.resolve();
+        await resume.promise;
+        return new Response(null, { status: 504 });
+      }
+      return Response.json({ content: current });
+    }
+    if (path.endsWith("/conclusions/list")) {
+      return Response.json({ items: entries, total: entries.length, page: 1, size: 50, pages: 1 });
+    }
+    if (path.endsWith("/conclusions")) {
+      const row = { id: String(++creates), content: body.conclusions[0].content };
+      entries.unshift(row);
+      return Response.json([row]);
+    }
+    if (request.method === "DELETE") {
+      entries = entries.filter(row => row.id !== path.split("/").at(-1));
+      return new Response(null, { status: 204 });
+    }
+    return Response.json({ id: body.id });
+  } });
+  const memory = createHonchoMemory({ baseURL: server.url.origin, workspaceId: "fixture", apiKey: "fixture" });
+  try {
+    expect(await memory.getSnapshot(scope.userId, "side")).toBe(former);
+    memory.ingestTurnAsync(scope, "one", "reply");
+    await started.promise;
+    memory.ingestTurnAsync(scope, "two", "reply");
+    await memory.flush(scope, []);
+    expect(appended).toBe(4);
+    expect(chats).toBe(1);
+    resume.resolve();
+    await memory.drain();
+    await memory.refreshProfile(scope);
+    expect(chats).toBe(3);
+    expect(creates).toBe(1);
+    expect(entries.map(row => row.content)).toEqual([current]);
+    expect(await memory.getSnapshot(scope.userId, "side")).toBe(current);
+  } finally {
+    resume.resolve();
+    await memory.drain();
     await server.stop(true);
   }
 });

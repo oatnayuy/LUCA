@@ -241,7 +241,8 @@ test("blocked output never enters Honcho even after safe text was emitted", asyn
   try {
     const stream = sse(await fixture.post("/chat/stream", { scope: main, text: "test" }));
     await stream.next("ready");
-    await stream.next("failed");
+    expect((await stream.next("delta")).data.text).toBe("safe");
+    await stream.next("interrupted");
     await stream.close();
     expect(ingested).toBe(0);
   } finally {

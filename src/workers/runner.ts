@@ -45,14 +45,14 @@ export function startWorker(
         async step(run) {
           signal.throwIfAborted();
           if (++steps > maxSteps) throw new Error("Worker step limit exceeded");
-          const [current] = await db.select({ status: asyncTasks.status, payload: asyncTasks.payload })
+          const [current] = await db.select({ status: asyncTasks.status })
             .from(asyncTasks).where(eq(asyncTasks.id, taskId));
           if (current?.status !== "running") {
             controller.abort();
             throw signal.reason;
           }
           signal.throwIfAborted();
-          return run(current.payload, signal);
+          return run(task.payload, signal);
         },
       }), signal);
       outcome = { status: "completed", resultSummary: Array.from(summary.trim()).slice(0, 500).join("") };

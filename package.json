@@ -10,6 +10,7 @@
     "worker": "bun src/worker.ts",
     "check": "tsc --noEmit",
     "test": "bun test",
+    "demo:transcript": "bun scripts/demo-transcript.ts",
     "smoke:real": "bun scripts/smoke-real.ts",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "bun src/db/migrate.ts"

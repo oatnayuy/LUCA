@@ -1,3 +1,4 @@
+import { testTopicStore } from "./topicFixture";
 import { expect, test } from "bun:test";
 import { eq } from "drizzle-orm";
 import { atomicUnits } from "../context/assembler";
@@ -5,9 +6,37 @@ import { originalUserText, untrusted } from "../context/untrusted";
 import { asyncTasks, sessions } from "../db/schema";
 import { finishTask } from "../db/tasks";
 import { streamKeys } from "../gateway/streamBuffer";
-import { createHonchoMemory } from "../memory/honcho";
+import { createHindsightMemory } from "../memory/hindsight";
 import { gatewayFixture, main, sse } from "./gatewayFixture";
 import { call, finish, MockLanguageModelV4, modelStream, reply } from "./model";
+
+const topicStore = testTopicStore();
+
+test("a failed bootstrap retries on the next turn and a failed refresh preserves the frozen snapshot", async () => {
+  let available = false;
+  const model = new MockLanguageModelV4({ async doStream() { return reply("done"); } });
+  const f = await gatewayFixture(model, {
+    async getSnapshot(_user, _scope, options) {
+      if (!available && options?.throwOnError) throw new Error("unavailable");
+      return available ? "remembered" : "";
+    },
+    async recall() { return ""; }, async flush() {}, ingestTurnAsync() {},
+  }, undefined, 10);
+  const turn = async (text: string) => {
+    expect(await (await f.post("/chat/stream", { scope: main, text })).text()).toContain("event: done");
+    const [session] = await f.db.select().from(sessions).where(eq(sessions.userId, f.userId));
+    return session;
+  };
+  try {
+    expect((await turn("first")).frozenMemorySnapshot).toBeNull();
+    available = true;
+    expect((await turn("second")).frozenMemorySnapshot).toBe("remembered");
+    available = false;
+    const compacted = await f.withCompaction({ threshold: 1, keepRecentTokens: 1 }, () => turn("third"));
+    expect(compacted.compactionSummary).toBe("Summary");
+    expect(compacted.frozenMemorySnapshot).toBe("remembered");
+  } finally { await f.close(); }
+}, 10_000);
 
 test("ten parallel sessions survive eight 200ms chat/tool preemptions with ordered atomic history", async () => {
   const started = Promise.withResolvers<void>();
@@ -119,8 +148,9 @@ test("injected ledger and input delimiters stay escaped and a rejected second ch
   } finally { await f.close(); }
 });
 
-test("main and side reply through a Honcho outage and acknowledgement removes the completed task from the next ledger", async () => {
-  const memory = createHonchoMemory({ baseURL: "http://127.0.0.1:1", apiKey: "fixture", workspaceId: "unreachable" });
+test("main and side reply through a Hindsight outage and acknowledgement removes the completed task from the next ledger", async () => {
+  const memory = createHindsightMemory({ baseURL: "http://127.0.0.1:1", prefix: "unreachable",
+    redis: { ...topicStore, get: async () => null }, model: new MockLanguageModelV4() });
   const f = await gatewayFixture(new MockLanguageModelV4({ async doStream() { return reply("okay"); } }), memory);
   async function chat(scope: object) {
     const stream = sse(await f.post("/chat/stream", { scope, text: "hello" }));

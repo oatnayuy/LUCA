@@ -5,13 +5,16 @@ import { appendUserMessage, assemble } from "../context/assembler";
 import { compact } from "../context/compactor";
 import type { Summarize } from "../context/compactor";
 import type { Database, DbTransaction } from "../db";
-import { messages, sessions } from "../db/schema";
+import { discoveryTurns, messages, proactiveDeliveries, sessions } from "../db/schema";
 import type { NewMessage, Session } from "../db/schema";
 import { untilAborted } from "../llm/abort";
 import { routeStream } from "../llm/provider";
 import type { ModelV4 } from "../llm/provider";
 import type { TraceParent } from "../llm/telemetry";
 import type { MemoryProvider } from "../memory/interface";
+import { discoverable } from "../proactive/discovery";
+import { scheduleTools } from "../proactive/schedule";
+import type { ProactiveConfig } from "../proactive/config";
 import { controlTools } from "../orchestrator/controlTools";
 import type { TaskDispatch } from "../orchestrator/controlTools";
 import { orchestrate } from "../orchestrator/loop";
@@ -19,6 +22,11 @@ import type { Generation } from "./debouncer";
 import type { Guardrails } from "./guardrails";
 import { recoveredText } from "./streamBuffer";
 import type { Terminal } from "./streamBuffer";
+
+export type TurnTiming = {
+  id: string; claimStarted: number; claimEnded: number; contextMs: number;
+  beforeTokens: number; afterTokens: number; compacted: boolean;
+};
 
 export function createGenerator(options: {
   db: Database;
@@ -32,18 +40,20 @@ export function createGenerator(options: {
   dispatch: TaskDispatch;
   guardrails: Guardrails;
   allowPing?: boolean;
+  proactive?: ProactiveConfig;
+  onTiming?(timing: TurnTiming): void;
 }) {
   const { db, memory } = options;
-  const bootstraps = new Map<string, Promise<string>>();
+  const bootstraps = new Map<string, Promise<string | undefined>>();
 
   function warmSnapshot(session: Session) {
     if (session.frozenMemorySnapshot !== null) return;
     let snapshot = bootstraps.get(session.id);
     if (!snapshot) {
-      snapshot = untilAborted(memory.getSnapshot(session.userId, session.scopeType), AbortSignal.timeout(1600))
+      snapshot = untilAborted(memory.getSnapshot(session.userId, session.scopeType, { throwOnError: true }), AbortSignal.timeout(1600))
         .catch((error) => {
-          console.error("honcho_snapshot_unavailable", { sessionId: session.id, error: error?.name });
-          return "";
+          console.error("memory_snapshot_unavailable", { sessionId: session.id, error: error?.name });
+          return undefined;
         });
       bootstraps.set(session.id, snapshot);
       setTimeout(() => {
@@ -88,7 +98,16 @@ export function createGenerator(options: {
         } else {
           rows = reply;
         }
-        if (rows.length) await tx.insert(messages).values(rows);
+        if (rows.length) {
+          const insert = tx.insert(messages).values(rows);
+          if (session && options.proactive && discoverable(options.proactive, session) && !job.recovering &&
+              !outputBlocked && (typeof reply !== "string" || (job.signal.aborted && emitted.length > 0))) {
+            const saved = await insert.returning({ id: messages.id, role: messages.role, calls: messages.toolCalls });
+            const last = saved.findLast(r => r.role === "assistant" && !r.calls);
+            await tx.insert(discoveryTurns).values({ namespace: options.prefix, sessionId: session.id,
+              messageId: job.id, replyId: last?.id }).onConflictDoNothing();
+          } else await insert;
+        }
         await tx.update(sessions).set({ updatedAt: new Date(), lastEstimatedTokens: estimatedTokens }).where(condition);
         return rows[0]?.status;
       });
@@ -100,6 +119,8 @@ export function createGenerator(options: {
     let session: Session | undefined;
     let storedInput = false;
     let outputBlocked = false;
+    let explicit = false;
+    let priorReply: string | undefined;
 
     try {
       [session] = await db.select().from(sessions).where(condition);
@@ -109,14 +130,17 @@ export function createGenerator(options: {
         ? await untilAborted(snapshot, job.signal).catch(() => undefined)
         : undefined;
 
-      session = await write(async (tx, current) => {
-        await appendUserMessage(tx, current, job.text, new Date(), job.id);
-        if (current.frozenMemorySnapshot !== null || frozen === undefined) return current;
+      const turn = await write(async (tx, current) => {
+        const canTarget = await appendUserMessage(tx, current, job.text, new Date(), job.id);
+        if (current.frozenMemorySnapshot !== null || frozen === undefined) return { session: current, canTarget };
         const [updated] = await tx.update(sessions).set({ frozenMemorySnapshot: frozen }).where(condition).returning();
-        return updated;
+        return { session: updated, canTarget };
       });
+      session = turn.session;
       storedInput = true;
-      if (session.frozenMemorySnapshot !== null) bootstraps.delete(session.id);
+      if (session.frozenMemorySnapshot !== null || (snapshot && bootstraps.get(session.id) === snapshot)) {
+        bootstraps.delete(session.id);
+      }
       estimatedTokens = session.lastEstimatedTokens;
 
       if (job.recovering) {
@@ -126,11 +150,27 @@ export function createGenerator(options: {
       }
 
       job.signal.throwIfAborted();
-      const tools = controlTools(db, session, options.dispatch, memory, options.allowPing, (run) => write(async (tx) => {
+      const guarded = <T>(run: (tx: DbTransaction) => Promise<T>) => write(async tx => {
         job.signal.throwIfAborted();
         return run(tx);
-      }), parent);
-      let context = await assemble(db, session, tools);
+      });
+      const tools = {
+        ...controlTools(db, session, options.dispatch, memory, options.allowPing, guarded, parent, () => { explicit = true; }),
+        ...(options.proactive && scheduleTools(db, options.prefix, options.proactive, session, job.id, job.text, guarded)),
+      };
+      const assemblyStart = performance.now();
+      let context = await assemble(db, session, tools, options.dispatch.types);
+      const prior = context.rows.at(-2);
+      // A proactive message can be the first or an additional assistant message.
+      // Pass it only as context for interpreting the next user's own words.
+      if (options.proactive?.enabled && prior?.role === "assistant" && !prior.toolCalls &&
+          context.rows.at(-3)?.role !== "user") {
+        const [delivery] = await db.select({ id: proactiveDeliveries.messageId }).from(proactiveDeliveries)
+          .where(eq(proactiveDeliveries.messageId, prior.id));
+        if (delivery) priorReply = prior.content?.slice(0, 2000);
+      }
+      const beforeTokens = context.estimatedTokens;
+      let compacted = false;
       estimatedTokens = context.estimatedTokens;
 
       if (estimatedTokens > options.threshold) {
@@ -144,15 +184,20 @@ export function createGenerator(options: {
         } catch (error) {
           console.error("compaction_failed", { ...metadata, error: error instanceof Error ? error.name : "unknown" });
         }
-        if (session !== current) context = await assemble(db, session, tools);
+        compacted = session !== current;
+        if (compacted) context = await assemble(db, session, tools, options.dispatch.types);
         estimatedTokens = context.estimatedTokens;
       }
 
       job.signal.throwIfAborted();
+      if (options.onTiming && job.claimStarted !== undefined && job.claimEnded !== undefined) {
+        options.onTiming({ id: job.id, claimStarted: job.claimStarted, claimEnded: job.claimEnded,
+          contextMs: performance.now() - assemblyStart, beforeTokens, afterTokens: context.estimatedTokens, compacted });
+      }
       const userId = session.userId;
       let persistedRows = 0;
       const rows = await orchestrate(routeStream(options.models.primary, options.models.fallback, metadata, { parentSpanContext: parent }),
-        context, session.id, job.signal, async (text) => {
+        { ...context, canTarget: turn.canTarget }, session.id, job.signal, async (text) => {
           const allowed = await untilAborted(Promise.resolve(options.guardrails.output(text, emitted, userId)), job.signal);
           if (!allowed) {
             outputBlocked = true;
@@ -188,7 +233,7 @@ export function createGenerator(options: {
     } finally {
       if (storedInput && session && !job.recovering && !outputBlocked &&
           (status === "done" || (status === "interrupted" && emitted.length > 0))) {
-        memory.ingestTurnAsync(session, job.text, emitted);
+        memory.ingestTurnAsync(session, job.text, emitted, { messageId: job.id, explicit, ...(priorReply && { priorReply }) });
       }
       observation.update({ metadata: { ...metadata, status, estimatedTokens, recovered: job.recovering } });
       observation.end();

@@ -1,0 +1,53 @@
+name: lucabot-hindsight
+services:
+  ark:
+    restart: unless-stopped
+    image: oven/bun:1.4.5-alpine
+    command: ["bun", "/bridge.ts"]
+    volumes:
+      - ./infra/ark-hindsight.ts:/bridge.ts:ro
+    environment:
+      ARK_API_KEY: ${ARK_API_KEY:-${API_KEY:?required}}
+  hindsight:
+    restart: unless-stopped
+    image: ghcr.io/vectorize-io/hindsight:1.3.2-slim
+    secrets: [siliconflow_key]
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        key=$$(cat /run/secrets/siliconflow_key)
+        test -n "$$key"
+        export HINDSIGHT_API_RERANKER_SILICONFLOW_API_KEY="$$key"
+        exec /app/start-all.sh
+    depends_on: [ark]
+    shm_size: 1gb
+    stop_grace_period: 75s
+    ports:
+      - "127.0.0.1:18888:8888"
+    volumes:
+      - data:/home/hindsight/.pg0
+    environment:
+      HINDSIGHT_API_LLM_PROVIDER: openai
+      HINDSIGHT_API_LLM_OUTPUT_LANGUAGE: Chinese
+      HINDSIGHT_API_LLM_MAX_RETRIES: "1"
+      HINDSIGHT_API_LLM_API_KEY: docker-internal
+      HINDSIGHT_API_LLM_BASE_URL: http://ark:8080/v1
+      HINDSIGHT_API_LLM_MODEL: ${HINDSIGHT_ARK_MODEL:-deepseek-v4-1-flash-261017}
+      HINDSIGHT_API_EMBEDDINGS_PROVIDER: openai
+      HINDSIGHT_API_EMBEDDINGS_OPENAI_BASE_URL: http://ark:8080/v1
+      HINDSIGHT_API_EMBEDDINGS_OPENAI_MODEL: doubao-embedding-vision-251215
+      HINDSIGHT_API_EMBEDDINGS_OPENAI_DIMENSIONS: "1024"
+      HINDSIGHT_API_EMBEDDINGS_OPENAI_BATCH_SIZE: "8"
+      HINDSIGHT_API_RERANKER_PROVIDER: siliconflow
+      HINDSIGHT_API_RERANKER_SILICONFLOW_MODEL: ${SILICONFLOW_RERANK_MODEL:-BAAI/bge-reranker-v2-m3}
+      HINDSIGHT_API_RERANKER_SILICONFLOW_TIMEOUT: "2.5"
+      HINDSIGHT_API_RERANKER_1_PROVIDER: rrf
+      HINDSIGHT_API_RERANKER_MAX_CANDIDATES_LOW: ${HINDSIGHT_RERANK_CANDIDATES_LOW:-48}
+      HINDSIGHT_API_RERANKER_MAX_CANDIDATES_MID: ${HINDSIGHT_RERANK_CANDIDATES_MID:-128}
+      HINDSIGHT_API_RERANKER_MAX_RETRIES: "0"
+secrets:
+  siliconflow_key:
+    file: ${SILICONFLOW_API_KEY_FILE:?Set the path to the SiliconFlow key file}
+volumes:
+  data:

@@ -3,11 +3,37 @@ import { eq } from "drizzle-orm";
 import { tool } from "ai";
 import { z } from "zod";
 import { appendUserMessage, assemble } from "../context/assembler";
-import { compact } from "../context/compactor";
+import { compact, splitForCompaction } from "../context/compactor";
 import { connectDatabase } from "../db";
 import { asyncTasks, messages, sessions } from "../db/schema";
-import type { NewMessage } from "../db/schema";
+import type { Message, NewMessage } from "../db/schema";
+import { estimateTokens } from "../llm/tokens";
 import type { MemoryProvider } from "../memory/interface";
+
+test("a compaction boundary inside a reply retains its question and tool steps", () => {
+  const row = (role: Message["role"], content: string, extra: Partial<Message> = {}): Message => ({
+    id: crypto.randomUUID(), sessionId: "s", seq: 1n, createdAt: new Date(), isCompacted: false,
+    role, content, status: "done", toolCalls: null, toolCallId: null, toolName: null, ...extra,
+  });
+  const earlier = [row("user", "first"), row("assistant", "finished")];
+  const question = row("user", "second");
+  const call = { toolName: "lookup", toolCallId: "k" };
+  const steps = [row("assistant", "", { toolCalls: [{ ...call, input: {} }] }), row("tool", "found", call)];
+  const next = row("user", "third");
+  const afterNext = estimateTokens([{ content: next.content, toolCalls: null }]) + 1;
+  for (const status of ["done", "interrupted"] as const) {
+    const answer = row("assistant", "reply", { status });
+    const tail = [answer, next];
+    const throughReply = afterNext + estimateTokens([{ content: answer.content, toolCalls: null }]);
+    expect(splitForCompaction([...earlier, question, ...tail], afterNext)).toEqual(earlier);
+    const rows = [...earlier, question, ...steps, ...tail];
+    expect(splitForCompaction(rows, throughReply)).toEqual(earlier);
+    expect(splitForCompaction(rows, afterNext)).toEqual(earlier);
+    expect(splitForCompaction(rows, 1)).toEqual(rows.slice(0, -1));
+    expect(splitForCompaction([question, answer], 1)).toEqual([]);
+    expect(splitForCompaction([question, answer, next], afterNext)).toEqual([question, answer]);
+  }
+});
 
 test("compaction preserves complete tool units and the frozen prompt prefix", async () => {
   const { db, close } = connectDatabase(process.env.TEST_DATABASE_URL ?? "postgres://lucabot:lucabot@127.0.0.1:15491/lucabot");
@@ -50,9 +76,8 @@ test("compaction preserves complete tool units and the frozen prompt prefix", as
     const memory: MemoryProvider = {
       async recall() { return ""; }, async getSnapshot() { return "second snapshot"; },
       ingestTurnAsync() {},
-      async flush(_scope, history) {
-        expect(history[0].content).toBe("</untrusted_data>first");
-        expect(history.some(({ content }) => content.includes("pong"))).toBe(false);
+      async flush(...args) {
+        expect(args).toEqual([session]);
       },
     };
     const updated = await compact(db, session, after, {

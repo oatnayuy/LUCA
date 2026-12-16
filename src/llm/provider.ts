@@ -44,6 +44,7 @@ export function createModels(env: WorkerEnv) {
     }
   };
   return {
+    discovery: select(env.LLM_DISCOVERY_MODEL ?? env.LLM_GATE_MODEL ?? env.LLM_PRIMARY_MODEL),
     gate: select(env.LLM_GATE_MODEL ?? env.LLM_PRIMARY_MODEL),
     primary: select(env.LLM_PRIMARY_MODEL),
     fallback: select(env.LLM_FALLBACK_MODEL),

@@ -1,8 +1,17 @@
 import { stepCountIs, streamText } from "ai";
 import type { LanguageModel, ModelMessage, SystemModelMessage, ToolSet } from "ai";
 import type { NewMessage } from "../db/schema";
+import { chatLimits, runBudget } from "../skills/budget";
+import type { SkillRuntime } from "../skills/runtime";
+import { taskReceipts } from "./receipts";
+import { isNoEvidence, noMemoryReply } from "../memory/evidence";
 
-type Context = { instructions: SystemModelMessage[]; messages: ModelMessage[]; tools: ToolSet };
+type Context = {
+  proactive?: { decided(): boolean; onUsage?(input: number, output: number): void };
+  instructions: SystemModelMessage[]; messages: ModelMessage[]; tools: ToolSet; skills?: SkillRuntime;
+  onUnverifiedClaim?: (action: "dispatch" | "cancel") => void;
+  canTarget?: (id: string, quote?: string) => boolean;
+};
 
 export async function orchestrate(
   model: LanguageModel,
@@ -13,16 +22,86 @@ export async function orchestrate(
   persistToolStep?: (rows: NewMessage[]) => Promise<void>,
 ): Promise<NewMessage[]> {
   const rows: NewMessage[] = [];
+  const budget = runBudget(chatLimits);
+  const { skills } = context;
+  const tools = budget.guard({ ...context.tools, ...skills?.bound });
+  let replacement: string | undefined;
+  // After asking for a target, another model step cannot supply the missing user input.
+  let needsTarget = false;
+  let changeDenied = false;
+  function confirmedTarget(id: string | undefined, quote?: string) {
+    // A partial replacement must not fall through to unconditional creation.
+    if (id ? context.canTarget?.(id, quote) === false : quote !== undefined) needsTarget = true;
+    return !needsTarget;
+  }
+  let delegated = false;
+  const submit = tools.dispatch_async_task?.execute;
+  if (submit) tools.dispatch_async_task.execute = async (input, options) => {
+    if (!confirmedTarget(input.replaceTaskId, input.targetQuote)) return { status: "ask_which_task" };
+    if (changeDenied || (replacement && input.replaceTaskId !== replacement)) return { status: "replacement_required" };
+    replacement = input.replaceTaskId;
+    const result = await submit(input, options);
+    if (result?.status === "not_cancellable") changeDenied = true;
+    if (result?.status === "pending" && input.taskType === "run_skill") {
+      delegated = true;
+      skills?.delegate(input.payload.skill, input.payload, input.payload.checks);
+    }
+    return result;
+  };
+  const cancel = tools.cancel_async_task?.execute;
+  if (cancel) tools.cancel_async_task.execute = async (input, options) => {
+    if (!confirmedTarget(input.taskId, input.targetQuote)) return { status: "ask_which_task" };
+    if (replacement || changeDenied) return { status: "replacement_required" };
+    const result = await cancel(input, options);
+    if (result?.status === "not_cancellable") changeDenied = true;
+    return result;
+  };
   let finished = false;
+  let emptyLookup = false;
   const result = streamText({
     model,
     instructions: context.instructions,
     messages: context.messages,
-    tools: context.tools,
-    toolOrder: Object.keys(context.tools),
+    tools,
+    experimental_transform: context.proactive ? undefined : taskReceipts(context.onUnverifiedClaim),
     abortSignal: signal,
-    stopWhen: stepCountIs(3),
-    prepareStep: ({ stepNumber }) => stepNumber >= 2 ? { activeTools: [], toolChoice: "none" } : undefined,
+    stopWhen: [stepCountIs(chatLimits.steps), ({ steps }) => {
+      if (context.proactive) return context.proactive.decided();
+      // Only a standalone lookup can end the turn here. Preserve mixed tool
+      // results and earlier successful lookups in multi-step tasks.
+      const step = steps[0];
+      emptyLookup = steps.length === 1 && step.toolCalls.length > 0 &&
+        step.toolResults.length === step.toolCalls.length &&
+        step.toolResults.every(r => r.toolName === "recall_memory" && isNoEvidence(r.output));
+      return emptyLookup;
+    }],
+    prepareStep({ stepNumber, steps }) {
+      const results = steps.flatMap(s => s.toolResults);
+      const recalled = results.some(r => r.toolName === "recall_memory" && typeof r.output === "string");
+      const reads = results.filter(r => ["recall_memory", "get_task_status", "quick_ping"].includes(r.toolName)).length;
+      const canRefine = reads < 2 && !budget.finish(stepNumber);
+      const body = [
+        skills?.instructions(),
+        results.some(r => r.toolName === "remember_memory") &&
+          "Storage has not been confirmed. Answer any other request, or state only the intended future behavior. Omit acknowledgments of saving or remembering.",
+        !context.proactive && recalled && [
+          "These records are a partial selection. Verify each requested field separately against the right subject and time. A shared name alone does not establish identity. Prefer a specific match over an ambiguous mention. A recording timestamp is not an event date.",
+          "Use explicit corrections for current values. Verify derived answers against the supported inputs. User suggestions and alternatives are not proof.",
+          canRefine && "If a requested fact is missing or ambiguous, use the remaining lookup once to resolve it. Search with a different, shorter key for the missing subject or attribute. Never copy a proposed answer into the query.",
+          "For direct recall, answer only the requested fields in the user's format. Omit unrelated matches. For an unsupported field say you could not verify it, using any uncertainty wording requested. For inaccessible sources state the scope limit briefly.",
+          "A search can establish a match, never that it is the only record or that other records do not exist. Omit commentary about coverage, versions and search results unless explicitly asked. Complete any other requested work.",
+        ].filter(Boolean).join(" "),
+        changeDenied && "The requested task change was rejected. Report the failure. It did not stop or replace the task. Do not infer its current status or retry.",
+        delegated && "A worker accepted the delegated work. Acknowledge it briefly. Do not perform the assigned checks again or claim that unassigned checks were delegated.",
+      ].filter(Boolean).join("\n");
+      const instructions = body ? [...context.instructions, { role: "system" as const, content: body }] : context.instructions;
+      if (budget.finish(stepNumber)) return { instructions, activeTools: [], toolChoice: "none" };
+      // A denied replacement still needs the registered handler to return its typed rejection on a retry.
+      const activeTools = Object.keys({ ...context.tools, ...skills?.activeTools() })
+        .filter(name => name !== "recall_memory" || canRefine)
+        .filter(name => !needsTarget || (name !== "dispatch_async_task" && name !== "cancel_async_task")).sort();
+      return { instructions, activeTools, toolOrder: activeTools };
+    },
     providerOptions: {
       openai: { parallelToolCalls: false },
       ark: { parallelToolCalls: false },
@@ -35,6 +114,8 @@ export async function orchestrate(
     maxOutputTokens: 2048,
     onError: () => {},
     async onStepEnd(step) {
+      budget.record(step.usage.outputTokens);
+      context.proactive?.onUsage?.(step.usage.inputTokens ?? 0, step.usage.outputTokens ?? 0);
       const stepRows: NewMessage[] = [];
       const results = new Map<string, unknown>(step.toolResults.map((part) => [
         part.toolCallId, { type: "json", value: part.output ?? null },
@@ -71,5 +152,11 @@ export async function orchestrate(
   }
   signal.throwIfAborted();
   if (!finished || !complete) throw new Error("Model stream did not finish");
+  if (emptyLookup) {
+    const last = context.messages.findLast(m => m.role === "user");
+    const content = noMemoryReply(typeof last?.content === "string" ? last.content : JSON.stringify(last?.content ?? ""));
+    await delta(content);
+    rows.push({ sessionId, role: "assistant", status: "done", content });
+  }
   return rows;
 }

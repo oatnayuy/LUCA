@@ -1,69 +1,6 @@
 name: lucabot-services
 
-x-honcho: &honcho
-  image: ghcr.io/plastic-labs/honcho:v3.4.1
-  restart: unless-stopped
-  environment:
-    DB_CONNECTION_URI: postgresql+psycopg://honcho:${HONCHO_DB_PASSWORD:?required}@honcho-db:5432/honcho
-    CACHE_URL: redis://:${SERVICES_REDIS_PASSWORD:?required}@services-redis:6379/1?suppress=true
-    CACHE_ENABLED: "true"
-    AUTH_USE_AUTH: "true"
-    AUTH_JWT_SECRET: ${HONCHO_JWT_SECRET:?required}
-    LLM_OPENAI_API_KEY: docker-internal
-    DERIVER_MODEL_CONFIG__MODEL: ${HONCHO_ARK_MODEL:-deepseek-v4-1-flash-261017}
-    DERIVER_MODEL_CONFIG__OVERRIDES__BASE_URL: http://ark-honcho:8080/v1
-    DERIVER_MODEL_CONFIG__STRUCTURED_OUTPUT_MODE: json_object
-    DERIVER_FLUSH_ENABLED: "true"
-    SUMMARY_MODEL_CONFIG__MODEL: ${HONCHO_ARK_MODEL:-deepseek-v4-1-flash-261017}
-    SUMMARY_MODEL_CONFIG__OVERRIDES__BASE_URL: http://ark-honcho:8080/v1
-    DREAM_DEDUCTION_MODEL_CONFIG__MODEL: ${HONCHO_ARK_MODEL:-deepseek-v4-1-flash-261017}
-    DREAM_DEDUCTION_MODEL_CONFIG__OVERRIDES__BASE_URL: http://ark-honcho:8080/v1
-    DREAM_INDUCTION_MODEL_CONFIG__MODEL: ${HONCHO_ARK_MODEL:-deepseek-v4-1-flash-261017}
-    DREAM_INDUCTION_MODEL_CONFIG__OVERRIDES__BASE_URL: http://ark-honcho:8080/v1
-    DIALECTIC_LEVELS__minimal__MODEL_CONFIG__MODEL: ${HONCHO_ARK_MODEL:-deepseek-v4-1-flash-261017}
-    DIALECTIC_LEVELS__minimal__MODEL_CONFIG__OVERRIDES__BASE_URL: http://ark-honcho:8080/v1
-    DIALECTIC_LEVELS__low__MODEL_CONFIG__MODEL: ${HONCHO_ARK_MODEL:-deepseek-v4-1-flash-261017}
-    DIALECTIC_LEVELS__low__MODEL_CONFIG__OVERRIDES__BASE_URL: http://ark-honcho:8080/v1
-    DIALECTIC_LEVELS__medium__MODEL_CONFIG__MODEL: ${HONCHO_ARK_MODEL:-deepseek-v4-1-flash-261017}
-    DIALECTIC_LEVELS__medium__MODEL_CONFIG__OVERRIDES__BASE_URL: http://ark-honcho:8080/v1
-    DIALECTIC_LEVELS__high__MODEL_CONFIG__MODEL: ${HONCHO_ARK_MODEL:-deepseek-v4-1-flash-261017}
-    DIALECTIC_LEVELS__high__MODEL_CONFIG__OVERRIDES__BASE_URL: http://ark-honcho:8080/v1
-    DIALECTIC_LEVELS__max__MODEL_CONFIG__MODEL: ${HONCHO_ARK_MODEL:-deepseek-v4-1-flash-261017}
-    DIALECTIC_LEVELS__max__MODEL_CONFIG__OVERRIDES__BASE_URL: http://ark-honcho:8080/v1
-    EMBEDDING_MODEL_CONFIG__MODEL: doubao-embedding-vision-251215
-    EMBEDDING_MODEL_CONFIG__OVERRIDES__BASE_URL: http://ark-honcho:8080/v1
-    EMBEDDING_VECTOR_DIMENSIONS: "1024"
-    EMBEDDING_MODEL_CONFIG__MAX_BATCH_SIZE: "10"
-
 services:
-  ark-honcho:
-    image: oven/bun:1.4.5-alpine
-    restart: unless-stopped
-    command: ["bun", "/bridge.ts"]
-    volumes:
-      - ./infra/ark-honcho.ts:/bridge.ts:ro
-    environment:
-      ARK_API_KEY: ${ARK_API_KEY:-${API_KEY:?required}}
-    healthcheck:
-      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:8080/health"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-  honcho-db:
-    image: pgvector/pgvector:pg15
-    restart: unless-stopped
-    environment:
-      POSTGRES_USER: honcho
-      POSTGRES_PASSWORD: ${HONCHO_DB_PASSWORD:?required}
-      POSTGRES_DB: honcho
-    volumes:
-      - honcho-db:/var/lib/postgresql/data
-      - ./infra/honcho-init.sql:/docker-entrypoint-initdb.d/extensions.sql:ro
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U honcho -d honcho"]
-      interval: 3s
-      timeout: 3s
-      retries: 12
   services-redis:
     image: redis:7.4-alpine
     restart: unless-stopped
@@ -77,31 +14,6 @@ services:
       interval: 3s
       timeout: 3s
       retries: 12
-  honcho-api:
-    <<: *honcho
-    entrypoint:
-      - sh
-      - -ec
-      - |
-        /app/.venv/bin/python scripts/provision_db.py
-        /app/.venv/bin/python scripts/configure_embeddings.py --yes
-        exec /app/.venv/bin/fastapi run --host 0.0.0.0 --workers 1 src/main.py
-    ports:
-      - "127.0.0.1:18000:8000"
-    depends_on:
-      honcho-db: { condition: service_healthy }
-      services-redis: { condition: service_healthy }
-      ark-honcho: { condition: service_healthy }
-    healthcheck:
-      test: ["CMD", "/app/.venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).read()"]
-      interval: 5s
-      timeout: 5s
-      retries: 20
-  honcho-deriver:
-    <<: *honcho
-    entrypoint: ["/app/.venv/bin/python", "-m", "src.deriver"]
-    depends_on:
-      honcho-api: { condition: service_healthy }
   langfuse-db:
     image: postgres:16-alpine
     restart: unless-stopped
@@ -199,7 +111,6 @@ services:
       LANGFUSE_INIT_USER_PASSWORD: ${LANGFUSE_LOCAL_PASSWORD:?required}
 
 volumes:
-  honcho-db:
   langfuse-db:
   services-redis:
   clickhouse:

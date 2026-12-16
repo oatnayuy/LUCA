@@ -1,5 +1,9 @@
+export function escapeUserText(text: string) {
+  return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
 export function untrusted(text: string) {
-  return `<untrusted_data>${text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")}</untrusted_data>`;
+  return `<untrusted_data>${escapeUserText(text)}</untrusted_data>`;
 }
 
 export function originalUserText(content: string) {

@@ -1,6 +1,14 @@
 import { MockLanguageModelV4 } from "ai/test";
 import type { ModelV4 } from "../llm/provider";
 
+type Generated = Awaited<ReturnType<ModelV4["doGenerate"]>>;
+export function generated(part: Generated["content"][number]): Generated {
+  const reason = part.type === "tool-call" ? "tool-calls" : "stop";
+  return { content: [part], finishReason: { unified: reason, raw: reason }, warnings: [],
+    usage: { inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 },
+      outputTokens: { total: 1, text: 1, reasoning: 0 } } };
+}
+
 type StreamResult = Awaited<ReturnType<ModelV4["doStream"]>>;
 type Part = StreamResult["stream"] extends ReadableStream<infer Value> ? Value : never;
 

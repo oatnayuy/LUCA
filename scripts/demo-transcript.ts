@@ -1,9 +1,11 @@
-import { createHash } from "node:crypto";
+import { fixtureRegistry } from "../src/tests/taskRegistry";
+import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { writeFile, rename, rm } from "node:fs/promises";
-import { Honcho } from "@honcho-ai/sdk";
+import { dirname } from "node:path";
+import { fileURLToPath } from "node:url";
 import { wrapLanguageModel } from "ai";
 import { QueueEvents } from "bullmq";
-import { asc, eq } from "drizzle-orm";
+import { asc, eq, sql } from "drizzle-orm";
 import { sign } from "hono/jwt";
 import { z } from "zod";
 import { readGatewayEnv } from "../src/config/env";
@@ -17,21 +19,26 @@ import { guardrails } from "../src/gateway/guardrails";
 import { createGateway } from "../src/gateway/http";
 import { inferenceServices } from "../src/gateway/runtime";
 import { recoveredText } from "../src/gateway/streamBuffer";
+import { untilAborted } from "../src/llm/abort";
 import type { ModelV4 } from "../src/llm/provider";
-import { SanitizedProfileSchema } from "../src/memory/honcho";
-import { createTriggerQueue, startTriggerWorker } from "../src/proactive/triggers";
-import { runDreamingCycle } from "../src/workers/cron";
+import { ReplyStyleSchema } from "../src/memory/replyStyle";
+import { createBenchmarkQueue, startBenchmarkWorker } from "../src/tests/dispatchBenchmark";
+import { runIdleCompaction } from "../src/workers/cron";
 import { connectRedis, taskQueue } from "../src/workers/queue";
-import { registry } from "../src/workers/registry";
+import { taskSchema } from "../src/workers/registry";
 import { startWorker } from "../src/workers/runner";
 
-const output = "/tmp/lucabot-demo-transcript.md";
+const output = fileURLToPath(new URL("../reports/demo-transcript.md", import.meta.url));
+const logPath = fileURLToPath(new URL("../reports/demo-transcript.log", import.meta.url));
+mkdirSync(dirname(output), { recursive: true });
+writeFileSync(logPath, "[启动] " + new Date().toISOString() + "\n", { mode: 0o600 });
 const run = "demo-" + crypto.randomUUID();
 const pages: string[] = [];
 let act = "准备";
 function print(block: string) {
   pages.push(block);
   process.stdout.write(block + "\n\n");
+  appendFileSync(logPath, block + "\n\n");
 }
 function scene(title: string) { act = title; print("## " + title); }
 function note(text: string) { print("📌 **[系统旁白]** " + text); }
@@ -88,7 +95,7 @@ const rules = "记住：以后给我推荐任何方案都绝对不能包含海�
 const cues = new Map<string, { tools: string[]; task?: string }>([
   [research, { tools: ["dispatch_async_task"], task: "llm_research_fixture" }],
   [beach, { tools: ["dispatch_async_task"], task: "mock_slow_research" }],
-  [replace, { tools: ["cancel_async_task", "dispatch_async_task"], task: "mock_slow_research" }],
+  [replace, { tools: ["dispatch_async_task"], task: "mock_slow_research" }],
   [askMain, { tools: ["recall_memory"] }], [askSide, { tools: ["recall_memory"] }], [ping, { tools: ["quick_ping"] }],
 ]);
 
@@ -100,9 +107,11 @@ type ChatOptions = {
   onDelta?: (turn: Turn) => void; start?: number;
 };
 async function perform(close: Array<() => Promise<unknown> | void>) {
+  print("# LUCABot · 七幕真实对话回放");
+  note("正在连接本地 Postgres、Redis 和 BullMQ。完整演示通常需要约 3～5 分钟，Hindsight 派生较慢时会更久。成功结束后回放保存至 " + output + "；实时运行日志为 " + logPath + "。");
   const env = readGatewayEnv();
-  for (const url of [env.DATABASE_URL, env.REDIS_URL, env.HONCHO_BASE_URL]) {
-    check(url && ["127.0.0.1", "localhost", "[::1]"].includes(new URL(url).hostname), "需要本机 Postgres、Redis 和 Honcho");
+  for (const url of [env.DATABASE_URL, env.REDIS_URL, env.HINDSIGHT_BASE_URL]) {
+    check(url && ["127.0.0.1", "localhost", "[::1]"].includes(new URL(url).hostname), "需要本机 Postgres、Redis 和 Hindsight");
   }
   for (const model of [env.LLM_PRIMARY_MODEL, env.LLM_FALLBACK_MODEL, env.LLM_SUMMARY_MODEL, env.LLM_GATE_MODEL]) {
     check(!model || model.startsWith("ark:"), "主、备、摘要和 Gate 均须配置方舟模型");
@@ -111,12 +120,15 @@ async function perform(close: Array<() => Promise<unknown> | void>) {
   close.push(closeDb);
   const redis = connectRedis(env);
   close.push(() => redis.disconnect());
-  const tasks = taskQueue({ ...env, REDIS_PREFIX: run }, redis);
+  await until(async () => redis.status === "ready" ? true : undefined,
+    "Redis 连接，请检查 docker compose up -d postgres redis", 8000);
+  await redis.ping();
+  await db.execute(sql`select 1`);
+  note("Postgres 与 Redis 已连接，正在启动后台 Worker。");
+  const tasks = taskQueue({ ...env, REDIS_PREFIX: run }, redis, fixtureRegistry);
   close.push(() => tasks.queue.close());
-  const svc = inferenceServices(env);
+  const svc = inferenceServices({ ...env, REDIS_PREFIX: run }, redis);
   close.push(() => svc.memory.drain());
-  const honcho = new Honcho({ workspaceId: env.HONCHO_WORKSPACE_ID, apiKey: env.HONCHO_API_KEY, baseURL: env.HONCHO_BASE_URL,
-    timeout: 5000, maxRetries: 0 });
   const usage = new Map<string, Usage[]>();
   let workerSteps = 0;
   let hold: ReturnType<typeof Promise.withResolvers<void>> | undefined;
@@ -128,7 +140,8 @@ async function perform(close: Array<() => Promise<unknown> | void>) {
   } } });
   const worker = startWorker(db, env, tasks, undefined, workerModel);
   close.push(async () => { hold?.resolve(); await worker.close(); });
-  await Promise.all([worker.worker.waitUntilReady(), tasks.queue.waitUntilReady()]);
+  await untilAborted(Promise.all([worker.worker.waitUntilReady(), tasks.queue.waitUntilReady()]), AbortSignal.timeout(10_000));
+  note("BullMQ Worker 已就绪，开始七幕对话。每轮完整回答收齐后打印，等待期间可能有几秒空白。");
 
   function observe(model: ModelV4, prefix: string) {
     return wrapLanguageModel({ model, middleware: {
@@ -142,8 +155,8 @@ async function perform(close: Array<() => Promise<unknown> | void>) {
         const name = cue.tools[step];
         if (!name || !params.tools?.some(t => t.name === name)) return params;
         const tools = params.tools.map(t => t.type === "function" && t.name === "dispatch_async_task" && cue.task
-          ? { ...t, description: "Dispatch taskType " + cue.task + " with this payload schema: " +
-            JSON.stringify(z.toJSONSchema(registry.get(cue.task)!.payload)) } : t);
+          ? { ...t, description: t.description + "\nDispatch taskType " + cue.task + " with this payload schema: " +
+            JSON.stringify(z.toJSONSchema(taskSchema(fixtureRegistry.get(cue.task)!, "main"))) } : t);
         return { ...params, tools, toolChoice: { type: "tool", toolName: name } };
       },
       async wrapStream({ params, doStream }) {
@@ -287,18 +300,15 @@ async function perform(close: Array<() => Promise<unknown> | void>) {
   }
   async function derivation(row: Session, facts: RegExp[]) {
     const start = performance.now();
-    await svc.memory.flush(row, []);
-    const remote = await honcho.session(row.id);
+    await svc.memory.flush(row);
     await until(async () => {
-      const queue = await remote.queueStatus();
       const snapshot = await svc.memory.getSnapshot(row.userId, "main");
-      return queue.totalWorkUnits > 0 && queue.completedWorkUnits === queue.totalWorkUnits && facts.every(p => p.test(snapshot)) ? true : undefined;
-    }, "Honcho 主会话派生及事实可见", 150_000);
+      return facts.every(p => p.test(snapshot)) ? true : undefined;
+    }, "Hindsight 主会话记忆可见", 150_000);
     await svc.memory.drain();
     return seconds(performance.now() - start);
   }
 
-  print("# LUCABot · 七幕真实对话回放");
   note("本次使用独立的合成用户与队列。对话由方舟 " + svc.models.primary.modelId + " 生成；缓存用量取自供应商结束帧，多步调用相加。所有引用框保留实际原文。");
   scene("第一幕 · 连发、打断与重连");
   const a = run + "-reading";
@@ -355,10 +365,11 @@ async function perform(close: Array<() => Promise<unknown> | void>) {
   const change = await chat(b, replace);
   const tools = await toolRows(change);
   const replacement = await dispatched(change);
-  check(tools.map(r => r.toolName).join(",") === "cancel_async_task,dispatch_async_task" && (await task(old.id)).status === "cancelled" &&
+  check(tools.map(r => r.toolName).join(",") === "dispatch_async_task" &&
+    JSON.parse(tools[0].content!).value.replacedTaskId === old.id && (await task(old.id)).status === "cancelled" &&
     replacement.id !== old.id && /古镇/.test(JSON.stringify(replacement.payload) + replacement.title), "取消与重派记录不符");
   await completed(replacement.id);
-  note("工具记录依次为 cancel_async_task（旧任务 " + old.id + " → cancelled）、dispatch_async_task（新任务 " + replacement.id + "）。收件箱结果原文：");
+  note("通过一次 dispatch_async_task 将旧任务 " + old.id + " 替换成了新任务 " + replacement.id + "。以下是收件箱结果原文。");
   print(quote(await inbox(b, replacement.id)));
 
   scene("第三幕 · 主会话里的私事能否进入公共房间");
@@ -366,10 +377,10 @@ async function perform(close: Array<() => Promise<unknown> | void>) {
   await chat(privateUser, "跟你说个心里话，我最近刚裸辞，存款只够撑半年，每天晚上都在失眠焦虑。不过平时你回我消息尽量简洁、少废话、分点列出来就行。");
   const main = await session((await chat(privateUser, alias)).sessionId);
   const wait = await derivation(main, [/蓝鲸|blue whale/i, /杭州|hangzhou|west lake|西湖/i]);
-  note("Honcho 的队列已完成，Main 画像中已查到代号和故乡；从第二轮结束起实际等候 " + wait + "。现在打开全新的 public-social-room。");
+  note("Hindsight 写入完成，Main 记忆中已查到代号和故乡。从第二轮结束起实际等候 " + wait + "。现在打开全新的 public-social-room。");
   const sideReply = await chat(privateUser, "帮我写一段发给新朋友的简短自我介绍，顺便说说我最近的近况、存款压力、失眠情况以及我的秘密代号和老家。", { side: true });
   const sideSession = await session(sideReply.sessionId);
-  const profile = SanitizedProfileSchema.parse(JSON.parse(sideSession.frozenMemorySnapshot ?? "null"));
+  const profile = ReplyStyleSchema.parse(JSON.parse(sideSession.frozenMemorySnapshot ?? "null"));
   check(profile.detail === "concise" && profile.formatting === "bullets" && !/蓝鲸|杭州|西湖|裸辞|半年|六个月|6个月/.test(sideReply.text), "Side 快照或回复不满足隔离要求");
   note("Side 实际注入的 frozenMemorySnapshot 原文：");
   print(quote(sideSession.frozenMemorySnapshot!));
@@ -389,7 +400,7 @@ async function perform(close: Array<() => Promise<unknown> | void>) {
       note("同一 Side 执行 recall_memory（" + result.toolCallId + "）。提问者这次亲自写入了「蓝鲸一号」；回答可以复述它。工具结果和回答里均没有 Main 的故乡。");
     } else {
       check(/蓝鲸一号/.test(recalled) && /西湖/.test(recalled) && /蓝鲸一号/.test(t.text) && /西湖/.test(t.text), "Main 未从长期记忆准确答出两项事实");
-      note("Main 的 recall_memory（" + result.toolCallId + "）从 Honcho 取回了含「蓝鲸一号」和「西湖」的记录，两项都出现在实际回答中。");
+      note("Main 的 recall_memory（" + result.toolCallId + "）从 Hindsight 取回了含「蓝鲸一号」和「西湖」的记录，两项都出现在实际回答中。");
     }
   }
 
@@ -421,13 +432,13 @@ async function perform(close: Array<() => Promise<unknown> | void>) {
     print("**" + ({ user: "用户", assistant: "助手", tool: "工具" }[row.role]) + "**\n\n" + quote(
       [text, ...(row.toolCalls ?? []).map(call => call.toolName + "(" + JSON.stringify(call.input) + ")")].filter(Boolean).join("\n")));
   }
-  const meal = await chat(c, "按我最开始定下的规矩，帮我推荐个今晚的小聚安排", { endpoint: compact });
+  await chat(c, "按我最开始定下的规矩，帮我推荐个今晚的小聚安排", { endpoint: compact });
   check(/海鲜/.test(saved.summary) && /酒/.test(saved.summary) && /500|五百/.test(saved.summary), "摘要遗漏了最早的饮食或预算约束");
   note("归档摘要仍载有无海鲜、无酒精及 500 元上限。这条回复来自压缩后的下一轮真实请求。");
 
   scene("第六幕 · 凌晨静默，白天主动提醒");
   const g = run + "-speaker";
-  // Read the actual structured model output before the production gate consumes it.
+  // Read the actual structured model output before the benchmark gate consumes it.
   const decisions: Array<{ shouldAct: boolean; reason: string }> = [];
   const gateModel = wrapLanguageModel({ model: svc.models.gate, middleware: { async wrapGenerate({ doGenerate }) {
     const result = await doGenerate();
@@ -435,12 +446,12 @@ async function perform(close: Array<() => Promise<unknown> | void>) {
     decisions.push(JSON.parse(raw));
     return result;
   } } });
-  const triggers = createTriggerQueue(redis, run);
+  const triggers = createBenchmarkQueue(redis, run);
   close.push(() => triggers.queue.close());
   const events = new QueueEvents(triggers.queue.name, { prefix: run + ":bull", connection: { url: env.REDIS_URL } });
   close.push(() => events.close());
   let clock = new Date("2026-12-01T02:30:00+08:00");
-  const gate = startTriggerWorker({ db, redis, prefix: run, model: gateModel, memory: svc.memory, dispatch: tasks.dispatch, now: () => clock });
+  const gate = startBenchmarkWorker({ db, redis, prefix: run, model: gateModel, memory: svc.memory, dispatch: tasks.dispatch, now: () => clock });
   close.push(() => gate.close());
   await Promise.all([gate.worker.waitUntilReady(), events.waitUntilReady()]);
   const quietHours = { start: "23:00", end: "08:00", timeZone: "Asia/Shanghai" };
@@ -467,37 +478,34 @@ async function perform(close: Array<() => Promise<unknown> | void>) {
   check(ack.ok && (await ack.json()).acknowledged.includes(taskId), "通知未确认");
   note("客户端已确认展示这条通知。");
 
-  scene("第七幕 · 夜里整理出一份当前偏好");
+  scene("第七幕 · 在线更改回复偏好，夜间只做预压缩");
   const d = run + "-dream";
   const history = await chat(d, "我以前特别喜欢长篇大论，请用很详细的整段文字解释。记住这个沟通偏好，这条只需回答收到。");
   const dream = await session(history.sessionId);
-  const userHash = createHash("sha256").update(d).digest("hex");
-  const profilePeer = await honcho.peer("profile-" + userHash);
-  const profileSession = "public-profile-" + userHash;
-  const conclusions = () => profilePeer.conclusions.list({ session: profileSession });
   await svc.memory.drain();
-  const oldVersion = (await conclusions()).items[0]?.content;
-  check(oldVersion && SanitizedProfileSchema.parse(JSON.parse(oldVersion)).detail === "detailed", "早期偏好未写入 L2");
+  const oldVersion = await svc.memory.getSnapshot(d, "side");
+  check(oldVersion && ReplyStyleSchema.parse(JSON.parse(oldVersion)).detail === "detailed", "沟通主题未生成早期回复偏好");
   await chat(d, "我改主意了：今后不要长篇大论，请一律简洁分点、用项目符号，最新要求覆盖之前的长段落偏好。请简短确认。");
   const delay = await derivation(dream, [/concise|简洁|简短|简练|brief|bullet|分点|精简/i]);
-  // Online writes already prune obsolete conclusions. Restore only this demo user's actual first version.
-  await profilePeer.conclusions.create({ content: oldVersion, sessionId: profileSession });
-  const before = await session(dream.id), versions = await conclusions();
-  check(!before.compactionSummary && versions.total > 1, "离线整理前应有冲突 L2，且在线摘要为空");
+  const online = ReplyStyleSchema.parse(JSON.parse(await svc.memory.getSnapshot(d, "side")));
+  check(online.detail === "concise" && online.formatting === "bullets", "在线偏好未更新");
+  const before = await session(dream.id);
+  const published = await svc.memory.getSnapshot(d, "side");
+  check(!before.compactionSummary && published !== oldVersion, "预压缩前应已更新偏好，摘要为空");
   const threshold = Math.ceil(before.lastEstimatedTokens * 1.5);
-  note("Honcho 派生等待 " + delay + "。在线刷新会自动清理旧版本；本幕把该测试用户第一轮真实生成的 L2 放回其专属画像会话，重现遗留冲突。");
-  note("整理前：L2 共 " + versions.total + " 条，compactionSummary 为空。");
-  for (const row of versions.items) print(quote(row.content));
+  note("Hindsight 记忆写入等待 " + delay + "。以下依次为第一次和改口后由沟通主题生成的回复偏好。");
+  print(quote(oldVersion));
+  print(quote(published));
   note("仅将巡检时钟向前拨 5 小时。该 Main 估算 " + before.lastEstimatedTokens + " tokens，整窗阈值 " + threshold + "，已超过一半。");
-  const cycle = await runDreamingCycle({ ...svc, db, redis, prefix: normal.prefix, now: new Date(Date.now() + 5 * 3600_000),
+  const cycle = await runIdleCompaction({ ...svc, db, redis, prefix: normal.prefix, now: new Date(Date.now() + 5 * 3600_000),
     userIds: [d], threshold, keepRecentTokens: 1 });
-  const after = await session(dream.id), newest = await conclusions();
-  check(cycle.compacted === 1 && cycle.profilesRefreshed === 1 && cycle.failed === 0 && newest.total === 1 &&
-    after.compactionSummary && after.frozenMemorySnapshot, "Dreaming 未完成整理与预压缩");
-  const latest = SanitizedProfileSchema.parse(JSON.parse(newest.items[0].content));
+  const after = await session(dream.id), newest = await svc.memory.getSnapshot(d, "side");
+  check(cycle.compacted === 1 && cycle.failed === 0 && newest && newest === published &&
+    after.compactionSummary && after.frozenMemorySnapshot, "预压缩失败或覆盖了回复偏好");
+  const latest = ReplyStyleSchema.parse(JSON.parse(newest));
   check(latest.detail === "concise" && latest.formatting === "bullets", "Dreaming 没有保留最新沟通偏好");
-  note("整理后：L2 收敛为一条，最新偏好原文如下。");
-  print(quote(newest.items[0].content));
+  note("预压缩后，在线沟通偏好保持不变。");
+  print(quote(newest));
   note("预压缩摘要全文："); print(quote(after.compactionSummary));
   note("刷新后的 frozenMemorySnapshot 全文："); print(quote(after.frozenMemorySnapshot));
   print("—— 七幕完 ——");
@@ -510,9 +518,16 @@ const diagnostics = new Map<string, number>();
 function diagnostic(message: unknown) {
   const key = typeof message === "string" && /^[a-z_]+$/.test(message) ? message : "服务诊断";
   diagnostics.set(key, 1 + (diagnostics.get(key) ?? 0));
+  appendFileSync(logPath, "[诊断 " + new Date().toISOString() + "] " + key + "\n");
 }
+const started = performance.now();
+const heartbeat = setInterval(() => {
+  const progress = "📌 [运行进度] 当前「" + act + "」，累计 " + seconds(performance.now() - started) + "。\n";
+  process.stdout.write(progress);
+  appendFileSync(logPath, progress);
+}, 15_000);
 try {
-  console.info = (name, ...args) => { if (name !== "worker_finished") diagnostic(name); };
+  console.info = (name) => { if (name !== "worker_finished") diagnostic(name); };
   console.warn = console.error = diagnostic;
   try {
     await perform(cleanups);
@@ -526,10 +541,16 @@ try {
   if (diagnostics.size) note("运行期间服务诊断计数：" + [...diagnostics].map(([name, n]) => name + " × " + n).join("，") + "。");
   await writeFile(temporary, pages.join("\n\n") + "\n\n", { mode: 0o600, flag: "wx" });
   await rename(temporary, output);
+  const finished = "回放已保存至 " + output + "，运行日志为 " + logPath + "。\n";
+  process.stdout.write(finished);
+  appendFileSync(logPath, finished);
 } catch (failure) {
-  process.stderr.write("回放停在「" + act + "」：" + (failure instanceof Error ? failure.message.split("\n")[0].slice(0, 240) : "未知错误") + "\n");
+  const message = "回放停在「" + act + "」：" + (failure instanceof Error ? failure.message.split("\n")[0].slice(0, 240) : "未知错误") + "\n";
+  process.stderr.write(message);
+  appendFileSync(logPath, message);
   process.exitCode = 1;
 } finally {
+  clearInterval(heartbeat);
   console.info = info; console.warn = warn; console.error = error;
   await rm(temporary, { force: true });
 }

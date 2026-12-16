@@ -23,7 +23,7 @@ test("compatible requests merge system messages and bound archived tool output f
       LANGFUSE_BASE_URL: "http://localhost", PORT: 3000, HOST: "127.0.0.1", AUTH_SECRET: "fixture",
       LLM_PRIMARY_MODEL: "compatible:fixture", LLM_FALLBACK_MODEL: "compatible:fixture",
       OPENAI_COMPATIBLE_BASE_URL: server.url.origin, OPENAI_COMPATIBLE_API_KEY: "fixture",
-      ARK_BASE_URL: server.url.origin, HONCHO_WORKSPACE_ID: "fixture", HONCHO_API_KEY: "fixture",
+      ARK_BASE_URL: server.url.origin, HINDSIGHT_BASE_URL: server.url.origin,
       CONTEXT_THRESHOLD_TOKENS: 80000, KEEP_RECENT_TOKENS: 20000,
     };
     const model = createModels(env).primary;

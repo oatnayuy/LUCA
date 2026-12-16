@@ -1,0 +1,1 @@
+ALTER TABLE "dream_sources" ADD COLUMN "audited" boolean DEFAULT false NOT NULL;

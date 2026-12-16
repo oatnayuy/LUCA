@@ -1,3 +1,4 @@
+import { fixtureRegistry } from "./taskRegistry";
 import { asc, eq } from "drizzle-orm";
 import { sign } from "hono/jwt";
 import { connectDatabase } from "../db";
@@ -16,7 +17,9 @@ export async function gatewayFixture(model: ModelV4, memory: MemoryProvider = {
   async recall() { return ""; }, async getSnapshot() { return ""; },
   ingestTurnAsync() {},
   async flush() {},
-}, filters: Guardrails = guardrails, debounceMs?: number) {
+}, filters: Guardrails = guardrails, debounceMs?: number,
+  config: Partial<Pick<Parameters<typeof createGateway>[0], "proactive" | "onTiming" | "threshold" | "keepRecentTokens" | "summarize" | "models">> & { idleTimeout?: number } = {}) {
+  const { idleTimeout, ...gatewayConfig } = config;
   const env = {
     REDIS_URL: process.env.TEST_REDIS_URL ?? "redis://127.0.0.1:16391",
     REDIS_PREFIX: `test-${crypto.randomUUID()}`,
@@ -24,17 +27,20 @@ export async function gatewayFixture(model: ModelV4, memory: MemoryProvider = {
   const { db, close } = connectDatabase(process.env.TEST_DATABASE_URL ?? "postgres://lucabot:lucabot@127.0.0.1:15491/lucabot");
   const userId = crypto.randomUUID();
   const redis = connectRedis(env);
-  const tasks = taskQueue(env, redis);
+  const tasks = taskQueue(env, redis, fixtureRegistry);
   await tasks.queue.waitUntilReady();
 
   const servers: Array<{ server: ReturnType<typeof Bun.serve>; gateway: ReturnType<typeof createGateway> }> = [];
+  const limits = { threshold: config.threshold ?? 80_000, keepRecentTokens: config.keepRecentTokens ?? 20_000 };
   function addServer() {
     const gateway = createGateway({
       db, redis, prefix: env.REDIS_PREFIX, memory, models: { primary: model, fallback: model },
       summarize: () => async () => "Summary",
-      threshold: 80_000, keepRecentTokens: 20_000, dispatch: tasks.dispatch, guardrails: filters, allowPing: true, authSecret, debounceMs,
+      dispatch: tasks.dispatch, guardrails: filters, allowPing: true, authSecret, debounceMs, ...gatewayConfig,
+      get threshold() { return limits.threshold; },
+      get keepRecentTokens() { return limits.keepRecentTokens; },
     });
-    const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: gateway.app.fetch });
+    const server = Bun.serve({ port: 0, hostname: "127.0.0.1", idleTimeout, fetch: gateway.app.fetch });
     servers.push({ gateway, server });
     return server.url;
   }
@@ -47,9 +53,15 @@ export async function gatewayFixture(model: ModelV4, memory: MemoryProvider = {
 
   return {
     env, db, userId, redis, tasks, addServer, headersFor,
+    // All consumers of the fixture queue must use the same limits. Change them only between turns.
+    async withCompaction<T>(next: typeof limits, work: () => Promise<T>) {
+      const previous = { ...limits };
+      Object.assign(limits, next);
+      try { return await work(); } finally { Object.assign(limits, previous); }
+    },
     get(path: string, customHeaders = headers) { return fetch(new URL(path, url), { headers: customHeaders }); },
-    post(path: string, input: object, serverUrl = url) {
-      return fetch(new URL(path, serverUrl), { method: "POST", headers, body: JSON.stringify(input) });
+    post(path: string, input: object, serverUrl = url, requestHeaders = headers) {
+      return fetch(new URL(path, serverUrl), { method: "POST", headers: requestHeaders, body: JSON.stringify(input) });
     },
     rows(sessionId: string) {
       return db.select().from(messages).where(eq(messages.sessionId, sessionId)).orderBy(asc(messages.seq));

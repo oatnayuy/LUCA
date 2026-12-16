@@ -71,6 +71,8 @@ return id
 `;
 
 export type Generation = {
+  claimStarted?: number;
+  claimEnded?: number;
   id: string;
   sessionId: string;
   text: string;
@@ -103,6 +105,7 @@ export function createDebouncer(redis: Redis, prefix: string, generate: (job: Ge
     active.set(sessionId, local);
     const { lease: leaseKey, processing: processingKey, pending, list } = generationKeys(prefix, sessionId);
     try {
+      const claimStarted = performance.now();
       const result = await redis.eval(claim, 6,
         leaseKey, processingKey, pending, list, due, running,
         sessionId, token, leaseMs, replaySeconds, batchPrefix,
@@ -111,6 +114,7 @@ export function createDebouncer(redis: Redis, prefix: string, generate: (job: Ge
       const [id, recovering, parts] = result;
       const { meta, stream } = streamKeys(prefix, id);
       const terminal = await generate({
+        claimStarted, claimEnded: performance.now(),
         id, sessionId, text: parts.join("\n"), recovering: Boolean(recovering), signal: controller.signal,
         async assertOwner() {
           if (await redis.get(leaseKey) !== token) throw new Error("Generation lease lost");

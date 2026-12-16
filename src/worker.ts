@@ -1,7 +1,8 @@
+import { startDreamWorker } from "./workers/dreaming";
 import { readWorkerEnv } from "./config/env";
 import { connectDatabase } from "./db";
 import { inferenceServices } from "./gateway/runtime";
-import { createTriggerQueue, startTriggerWorker } from "./proactive/triggers";
+import { startProactive } from "./proactive/worker";
 import { startTracing } from "./llm/telemetry";
 import { startWorkerCron } from "./workers/cron";
 import { connectRedis, taskQueue } from "./workers/queue";
@@ -12,21 +13,23 @@ const stopTracing = startTracing(env);
 const { db, close } = connectDatabase(env.DATABASE_URL);
 const redis = connectRedis(env);
 const tasks = taskQueue(env, redis);
-const services = inferenceServices(env);
+const services = inferenceServices(env, redis, db);
+const dreams = startDreamWorker({ db, redis, prefix: env.REDIS_PREFIX, adapter: services.adapter,
+  config: services.dreamConfig, model: services.models[services.dreamConfig.model] });
+await dreams?.ready;
 const { worker, close: closeWorker } = startWorker(db, env, tasks, undefined, services.models.primary);
 await Promise.all([tasks.queue.waitUntilReady(), worker.waitUntilReady()]);
-const triggers = createTriggerQueue(redis, env.REDIS_PREFIX);
-const gate = startTriggerWorker({ db, redis, prefix: env.REDIS_PREFIX, model: services.models.gate,
+const gate = startProactive({ config: services.proactive, guardrails: services.guardrails, db, redis,
+  prefix: env.REDIS_PREFIX, model: services.models.gate, discoveryModel: services.models.discovery, fallback: services.models.fallback,
   memory: services.memory, dispatch: tasks.dispatch });
 await gate.worker.waitUntilReady();
-const stopCron = startWorkerCron(db, tasks, { ...services, db, redis, prefix: env.REDIS_PREFIX },
-  { emitTriggerEvent: triggers.emitTriggerEvent, inspectors: [] });
+const stopCron = startWorkerCron(db, tasks, { ...services, db, redis, prefix: env.REDIS_PREFIX });
 console.info("worker_ready");
 
 async function shutdown() {
   stopCron();
+  await dreams?.close();
   await gate.close();
-  await triggers.queue.close();
   await closeWorker();
   await tasks.queue.close();
   redis.disconnect();

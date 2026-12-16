@@ -227,7 +227,7 @@ test("replay closes at a later cursor or expired stream and rate-limit failures 
   }
 });
 
-test("blocked output never enters Honcho even after safe text was emitted", async () => {
+test("blocked output never enters Hindsight even after safe text was emitted", async () => {
   let ingested = 0;
   const fixture = await gatewayFixture(new MockLanguageModelV4({ doStream: modelStream(
     { type: "text-start", id: "answer" },

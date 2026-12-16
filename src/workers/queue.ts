@@ -1,12 +1,13 @@
 import { Queue } from "bullmq";
 import Redis from "ioredis";
-import { and, asc, inArray, lt } from "drizzle-orm";
+import { and, asc, inArray, lt, sql } from "drizzle-orm";
 import type { CoreEnv } from "../config/env";
 import type { Database } from "../db";
 import { asyncTasks } from "../db/schema";
+import { claimableTask } from "../db/tasks";
 import type { TraceParent } from "../llm/telemetry";
 import type { TaskDispatch } from "../orchestrator/controlTools";
-import { registry } from "./registry";
+import { registry, validateTask } from "./registry";
 
 export type TaskJob = { taskId: string; trace?: TraceParent };
 
@@ -27,7 +28,7 @@ export function eventChannel(prefix: string, userId: string) {
   return `${prefix}:events:${userId}`;
 }
 
-export function taskQueue(config: RedisConfig, redis: Redis) {
+export function taskQueue(config: RedisConfig, redis: Redis, handlers = registry) {
   const prefix = `${config.REDIS_PREFIX}:bull`;
   const name = "async-tasks";
   const queue = new Queue<TaskJob>(name, {
@@ -47,17 +48,18 @@ export function taskQueue(config: RedisConfig, redis: Redis) {
   };
 
   const dispatch: TaskDispatch = {
-    types: [...registry.keys()].sort(),
-    validate: (taskType, payload) => registry.get(taskType)?.payload.safeParse(payload).success === true,
+    handlers, types: [...handlers.keys()].sort(),
+    validate: (type, payload, scope) => validateTask(type, payload, scope, handlers),
     enqueue,
     async notify(userId) { await redis.publish(eventChannel(config.REDIS_PREFIX, userId), "task"); },
   };
 
   return {
-    queue, dispatch, prefix, name,
+    queue, dispatch, prefix, name, handlers,
     async reconcile(db: Database) {
       const tasks = await db.select({ id: asyncTasks.id }).from(asyncTasks)
-        .where(and(inArray(asyncTasks.status, ["pending", "running"]), lt(asyncTasks.updatedAt, new Date(Date.now() - 15_000))))
+        .where(and(inArray(asyncTasks.taskType, dispatch.types), claimableTask(),
+          lt(asyncTasks.updatedAt, sql`now() - interval '15 seconds'`)))
         .orderBy(asc(asyncTasks.updatedAt), asc(asyncTasks.id));
       for (const { id } of tasks) {
         const job = await queue.getJob(id);

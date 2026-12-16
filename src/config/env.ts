@@ -24,8 +24,6 @@ const optionalSecret = z.preprocess((value) => value === "" ? undefined : value,
 const listener = z.object({
   PORT: integer(1, 65535).default(3000),
   HOST: z.string().min(1).default("127.0.0.1"),
-  WECHAT_APP_ID: optionalSecret,
-  WECHAT_APP_SECRET: optionalSecret,
   AUTH_SECRET: z.string().min(32),
 });
 
@@ -33,6 +31,7 @@ const inference = z.object({
   LLM_PRIMARY_MODEL: model,
   LLM_FALLBACK_MODEL: model,
   LLM_GATE_MODEL: model.optional(),
+  LLM_DISCOVERY_MODEL: model.optional(),
   LLM_SUMMARY_MODEL: model.optional(),
   OPENAI_API_KEY: optionalSecret,
   ANTHROPIC_API_KEY: optionalSecret,
@@ -40,9 +39,12 @@ const inference = z.object({
   ARK_API_KEY: optionalSecret,
   ARK_BASE_URL: url("http:", "https:").default("https://ark.cn-beijing.volces.com/api/v3"),
   OPENAI_COMPATIBLE_BASE_URL: url("http:", "https:").optional(),
-  HONCHO_WORKSPACE_ID: z.string().regex(/^[a-zA-Z0-9_-]+$/),
-  HONCHO_API_KEY: z.string().min(1),
-  HONCHO_BASE_URL: url("http:", "https:").optional(),
+  HINDSIGHT_BASE_URL: url("http:", "https:").default("http://127.0.0.1:18888"),
+  PROACTIVE_CONFIG: z.string().optional(),
+  WECHAT_APP_ID: optionalSecret,
+  WECHAT_APP_SECRET: optionalSecret,
+  DREAMING_CONFIG: z.string().optional(),
+  HINDSIGHT_API_KEY: optionalSecret,
   CONTEXT_THRESHOLD_TOKENS: integer(1000, 2_000_000).default(80_000),
   KEEP_RECENT_TOKENS: integer(1, 2_000_000).default(20_000),
 }).superRefine((env, ctx) => {
@@ -52,7 +54,7 @@ const inference = z.object({
     compatible: ["OPENAI_COMPATIBLE_API_KEY", "OPENAI_COMPATIBLE_BASE_URL"],
     ark: ["ARK_API_KEY"],
   } as const;
-  for (const selected of new Set([env.LLM_PRIMARY_MODEL, env.LLM_FALLBACK_MODEL, env.LLM_SUMMARY_MODEL, env.LLM_GATE_MODEL])) {
+  for (const selected of new Set([env.LLM_PRIMARY_MODEL, env.LLM_FALLBACK_MODEL, env.LLM_SUMMARY_MODEL, env.LLM_GATE_MODEL, env.LLM_DISCOVERY_MODEL])) {
     if (!selected) continue;
     const provider = selected.split(":")[0] as keyof typeof required;
     for (const key of required[provider]) {

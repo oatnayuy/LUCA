@@ -8,6 +8,41 @@
       "when": 1796044813726,
       "tag": "0000_unknown_prima",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1797144943614,
+      "tag": "0001_dreaming",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1797145129739,
+      "tag": "0002_dream_audit",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1797259156714,
+      "tag": "0003_proactive",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1797309220780,
+      "tag": "0004_follow_up_matter",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1797312384199,
+      "tag": "0005_discovery_turns",
+      "breakpoints": true
     }
   ]
 }

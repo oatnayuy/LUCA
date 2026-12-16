@@ -1,6 +1,5 @@
 import { randomBytes } from "node:crypto";
 import { chmod, rename, writeFile } from "node:fs/promises";
-import { sign } from "hono/jwt";
 
 const envPath = ".env";
 const servicesPath = ".env.services";
@@ -13,22 +12,19 @@ if (await Bun.file(servicesPath).exists()) {
 
 const secret = () => randomBytes(32).toString("hex");
 const services = Object.fromEntries([
-  "HONCHO_DB_PASSWORD", "HONCHO_JWT_SECRET", "SERVICES_REDIS_PASSWORD", "LANGFUSE_DB_PASSWORD",
+  "SERVICES_REDIS_PASSWORD", "LANGFUSE_DB_PASSWORD",
   "LANGFUSE_SALT", "LANGFUSE_ENCRYPTION_KEY", "LANGFUSE_NEXTAUTH_SECRET",
   "CLICKHOUSE_PASSWORD", "MINIO_PASSWORD", "LANGFUSE_LOCAL_PASSWORD",
 ].map((name) => [name, secret()]));
 services.LANGFUSE_LOCAL_EMAIL = "lucabot-local@example.test";
 
-const workspaceId = process.env.HONCHO_WORKSPACE_ID || "lucabot";
 const settings = {
   AUTH_SECRET: (process.env.AUTH_SECRET?.length ?? 0) >= 32 ? process.env.AUTH_SECRET! : secret(),
   LLM_PRIMARY_MODEL: process.env.LLM_PRIMARY_MODEL?.startsWith("ark:")
     ? process.env.LLM_PRIMARY_MODEL : "ark:deepseek-v4-1-flash-261017",
   LLM_FALLBACK_MODEL: process.env.LLM_FALLBACK_MODEL?.startsWith("ark:")
     ? process.env.LLM_FALLBACK_MODEL : "ark:doubao-seed-2-1-pro-260915",
-  HONCHO_WORKSPACE_ID: workspaceId,
-  HONCHO_BASE_URL: "http://127.0.0.1:18000",
-  HONCHO_API_KEY: await sign({ w: workspaceId, t: new Date().toISOString() }, services.HONCHO_JWT_SECRET, "HS256"),
+  HINDSIGHT_BASE_URL: process.env.HINDSIGHT_BASE_URL || "http://127.0.0.1:18888",
   LANGFUSE_BASE_URL: "http://127.0.0.1:13000",
   LANGFUSE_PUBLIC_KEY: "pk-lf-" + secret(),
   LANGFUSE_SECRET_KEY: "sk-lf-" + secret(),

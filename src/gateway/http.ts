@@ -7,7 +7,7 @@ import { verify } from "hono/jwt";
 import { streamSSE } from "hono/streaming";
 import type { SSEStreamingApi } from "hono/streaming";
 import { z } from "zod";
-import { asyncTasks, inboxEvents, sessions } from "../db/schema";
+import { asyncTasks, inboxEvents, messages, proactiveDeliveries, sessions } from "../db/schema";
 import { eventChannel } from "../workers/queue";
 import { createDebouncer } from "./debouncer";
 import { createGenerator } from "./generate";
@@ -29,7 +29,9 @@ const jwtClaims = z.object({
 });
 const generationId = z.uuid();
 const sseCursor = z.string().regex(/^\d{1,19}-\d{1,19}$/);
-const ackInput = z.object({ taskIds: z.array(z.uuid()).min(1).max(100) });
+const ackInput = z.object({
+  taskIds: z.array(z.uuid()).max(100).default([]), messageIds: z.array(z.uuid()).max(100).default([]),
+}).refine(v => v.taskIds.length + v.messageIds.length > 0);
 const taskFields = {
   id: asyncTasks.id, sourceSessionId: asyncTasks.sourceSessionId, title: asyncTasks.title,
   taskType: asyncTasks.taskType, status: asyncTasks.status, resultSummary: asyncTasks.resultSummary,
@@ -129,6 +131,15 @@ export function createGateway(options: Parameters<typeof createGenerator>[0] & {
       .orderBy(asc(inboxEvents.seq)).limit(100);
   }
 
+  function deliveries(userId: string, sessionId?: string) {
+    return db.select({ id: messages.id, sessionId: messages.sessionId, content: messages.content,
+      createdAt: messages.createdAt, followUpId: proactiveDeliveries.followUpId })
+      .from(proactiveDeliveries).innerJoin(messages, eq(messages.id, proactiveDeliveries.messageId))
+      .innerJoin(sessions, eq(messages.sessionId, sessions.id))
+      .where(and(eq(sessions.userId, userId), isNull(proactiveDeliveries.acknowledgedAt),
+        sessionId ? eq(sessions.id, sessionId) : undefined)).orderBy(asc(messages.seq)).limit(100);
+  }
+
   function eventStream(c: Context<Auth>, generation?: { id: string; sessionId: string; cursor: string }) {
     c.header("X-Accel-Buffering", "no");
     return streamSSE(c, async (stream: SSEStreamingApi) => {
@@ -170,14 +181,19 @@ export function createGateway(options: Parameters<typeof createGenerator>[0] & {
           }
           const now = Date.now();
           if (updates.changed() || now - lastInbox >= 2000) {
-            const entries = await inbox(c.get("userId"), generation?.sessionId);
+            const [entries, notifications] = await Promise.all([
+              inbox(c.get("userId"), generation?.sessionId), deliveries(c.get("userId"), generation?.sessionId),
+            ]);
+            for (const message of notifications) {
+              if (!seen.has(message.id)) await stream.writeSSE({ event: "proactive", data: JSON.stringify(message) });
+            }
             for (const entry of entries) {
               if (!seen.has(entry.id)) {
                 if (stream.aborted) return;
                 await stream.writeSSE({ event: "task", data: JSON.stringify(entry) });
               }
             }
-            seen = new Set(entries.map(({ id }) => id));
+            seen = new Set([...entries, ...notifications].map(({ id }) => id));
             lastInbox = now;
           }
           if (now - lastHeartbeat >= 10_000) {
@@ -227,18 +243,33 @@ export function createGateway(options: Parameters<typeof createGenerator>[0] & {
   });
 
   app.get("/events", (c) => eventStream(c));
-  app.get("/inbox", async (c) => c.json({ events: await inbox(c.get("userId")) }));
+  app.get("/inbox", async (c) => {
+    const userId = c.get("userId");
+    return c.json({ events: await inbox(userId), messages: await deliveries(userId) });
+  });
   app.post("/inbox/ack", limitBody, async (c) => {
     const input = ackInput.safeParse(await c.req.json().catch(() => null));
     if (!input.success) return c.json({ error: "invalid_ack_input" }, 400);
-    const acknowledged = await db.update(asyncTasks).set({ notifiedAt: new Date() }).where(and(
-      eq(asyncTasks.userId, c.get("userId")), inArray(asyncTasks.id, input.data.taskIds),
-      isNull(asyncTasks.notifiedAt), inArray(asyncTasks.status, ["completed", "failed", "cancelled"]),
-    )).returning({ id: asyncTasks.id });
-    return c.json({ acknowledged: acknowledged.map(({ id }) => id) });
+    const { taskIds, messageIds } = input.data;
+    const userId = c.get("userId"), now = new Date();
+    const result = await db.transaction(async tx => {
+      const tasks = taskIds.length ? await tx.update(asyncTasks).set({ notifiedAt: now }).where(and(
+        isNull(asyncTasks.followUpId), eq(asyncTasks.userId, userId), inArray(asyncTasks.id, taskIds),
+        isNull(asyncTasks.notifiedAt), inArray(asyncTasks.status, ["completed", "failed", "cancelled"]),
+      )).returning({ id: asyncTasks.id }) : [];
+      const acknowledged = tasks.map(task => task.id);
+      if (!messageIds.length) return { acknowledged };
+      const owned = tx.select({ id: messages.id }).from(messages).innerJoin(sessions, eq(sessions.id, messages.sessionId))
+        .where(and(eq(sessions.userId, userId), inArray(messages.id, messageIds)));
+      const seen = await tx.update(proactiveDeliveries).set({ acknowledgedAt: now })
+        .where(and(inArray(proactiveDeliveries.messageId, owned), isNull(proactiveDeliveries.acknowledgedAt)))
+        .returning({ id: proactiveDeliveries.messageId });
+      return { acknowledged, acknowledgedMessages: seen.map(m => m.id) };
+    });
+    return c.json(result);
   });
   app.get("/tasks", async (c) => {
-    const tasks = await db.select(taskFields).from(asyncTasks).where(eq(asyncTasks.userId, c.get("userId")))
+    const tasks = await db.select(taskFields).from(asyncTasks).where(and(eq(asyncTasks.userId, c.get("userId")), isNull(asyncTasks.followUpId)))
       .orderBy(desc(asyncTasks.createdAt), desc(asyncTasks.id)).limit(100);
     return c.json({ tasks });
   });

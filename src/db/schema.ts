@@ -4,7 +4,6 @@ import { bigserial, boolean, check, index, integer, jsonb, pgTable, text, timest
 export const scopeTypes = ["main", "side"] as const;
 export const taskStatuses = ["pending", "running", "completed", "failed", "cancelled"] as const;
 export type ScopeType = typeof scopeTypes[number];
-export type TaskStatus = typeof taskStatuses[number];
 export type TaskPayload = Record<string, unknown>;
 export type ToolCall = { toolCallId: string; toolName: string; input: unknown };
 
@@ -54,6 +53,7 @@ export const asyncTasks = pgTable("async_tasks", {
   id: uuid().primaryKey().defaultRandom(),
   userId: text("user_id").notNull(),
   sourceSessionId: uuid("source_session_id").notNull().references(() => sessions.id),
+  followUpId: uuid("follow_up_id"),
   taskType: text("task_type").notNull(),
   title: text().notNull(),
   payload: jsonb().$type<TaskPayload>().notNull(),
@@ -80,3 +80,74 @@ export const inboxEvents = pgTable("inbox_events", {
 export type Session = typeof sessions.$inferSelect;
 export type Message = typeof messages.$inferSelect;
 export type NewMessage = typeof messages.$inferInsert;
+
+// Only successfully processed user turns are eligible. No second copy of chat content.
+export const dreamSources = pgTable("dream_sources", {
+  messageId: uuid("message_id").primaryKey().references(() => messages.id, { onDelete: "cascade" }),
+  partition: text().notNull(), topics: jsonb().$type<string[]>().notNull(),
+  audited: boolean().notNull().default(false),
+  reviewed: boolean().notNull().default(false),
+}, t => [index("dream_pending_idx").on(t.partition, t.reviewed)]);
+
+export const dreamRuns = pgTable("dream_runs", {
+  id: uuid().primaryKey().defaultRandom(),
+  sessionId: uuid("session_id").notNull().references(() => sessions.id, { onDelete: "cascade" }),
+  partition: text().notNull(), mode: text().notNull(), status: text().notNull(),
+  revision: text().notNull(), checkpoint: jsonb(), undo: jsonb().notNull().default([]),
+  ...timestamps(),
+}, t => [index("dream_runs_idx").on(t.partition, t.createdAt)]);
+
+// Only eligible chat turns enter discovery. The original text stays in messages.
+export const discoveryTurns = pgTable("discovery_turns", {
+  messageId: uuid("message_id").primaryKey().references(() => messages.id, { onDelete: "cascade" }),
+  replyId: uuid("reply_id").references(() => messages.id, { onDelete: "set null" }),
+  sessionId: uuid("session_id").notNull().references(() => sessions.id, { onDelete: "cascade" }),
+  namespace: text().notNull(),
+  queuedAt: timestamp("queued_at", { withTimezone: true }).notNull().defaultNow(),
+  processedAt: timestamp("processed_at", { withTimezone: true }),
+}, t => [
+  index("discovery_pending").on(t.namespace, t.sessionId, t.queuedAt).where(sql`${t.processedAt} is null`),
+  index("discovery_history").on(t.namespace, t.sessionId, t.processedAt),
+]);
+
+// A revision identifies a single wake-up. Queues carry only its id and revision.
+export const followUps = pgTable("follow_ups", {
+  id: uuid().primaryKey().defaultRandom(),
+  namespace: text().notNull(),
+  sessionId: uuid("session_id").notNull().references(() => sessions.id, { onDelete: "cascade" }),
+  key: text().notNull(),
+  source: text({ enum: ["user", "app", "discovered"] }).notNull(),
+  objective: text().notNull(),
+  evidence: text(),
+  matter: jsonb().$type<{ subject: string; aspect: string | null; priorId?: string; triggerId?: string }>(),
+  skill: text(),
+  direct: boolean().notNull().default(false),
+  quietHours: jsonb("quiet_hours").$type<{ start: string; end: string; timeZone: string }>(),
+  intervalSeconds: integer("interval_seconds"),
+  state: text({ enum: ["ready", "waiting", "closed", "failed"] }).notNull().default("ready"),
+  dueAt: timestamp("due_at", { withTimezone: true }).notNull(),
+  nextAt: timestamp("next_at", { withTimezone: true }).notNull(),
+  revision: integer().notNull().default(0),
+  taskId: uuid("task_id"),
+  ...timestamps(),
+}, t => [
+  uniqueIndex("follow_up_key").on(t.namespace, t.sessionId, t.key),
+  index("follow_up_due").on(t.namespace, t.nextAt).where(sql`${t.state} = 'ready'`),
+  index("follow_up_worker").on(t.taskId),
+  check("valid_follow_up", sql`${t.source} in ('user','app','discovered') and ${t.state} in ('ready','waiting','closed','failed')
+    and (${t.intervalSeconds} is null or ${t.intervalSeconds} >= 60)
+    and (${t.source} <> 'discovered' or (not ${t.direct} and ${t.skill} is null and ${t.intervalSeconds} is null))`),
+]);
+
+// The assistant message is the only copy of a notification's body.
+export const proactiveDeliveries = pgTable("proactive_deliveries", {
+  messageId: uuid("message_id").primaryKey().references(() => messages.id, { onDelete: "cascade" }),
+  followUpId: uuid("follow_up_id").notNull().references(() => followUps.id, { onDelete: "cascade" }),
+  revision: integer().notNull(),
+  taskId: uuid("task_id"),
+  deliveredAt: timestamp("delivered_at", { withTimezone: true }).notNull().defaultNow(),
+  acknowledgedAt: timestamp("acknowledged_at", { withTimezone: true }),
+}, t => [
+  uniqueIndex("proactive_delivery_once").on(t.followUpId, t.revision),
+  index("proactive_delivery_time").on(t.deliveredAt),
+]);

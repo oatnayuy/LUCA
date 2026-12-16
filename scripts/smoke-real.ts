@@ -1,9 +1,9 @@
+import { fixtureRegistry } from "../src/tests/taskRegistry";
 import { createHash } from "node:crypto";
 import { strict as assert } from "node:assert";
 import { and, asc, eq } from "drizzle-orm";
 import { asSchema } from "ai";
 import { sign } from "hono/jwt";
-import { Honcho } from "@honcho-ai/sdk";
 import { readGatewayEnv } from "../src/config/env";
 import type { GatewayEnv } from "../src/config/env";
 import { assemble, atomicUnits } from "../src/context/assembler";
@@ -12,42 +12,47 @@ import { asyncTasks, inboxEvents, messages, sessions } from "../src/db/schema";
 import { streamKeys } from "../src/gateway/streamBuffer";
 import { inferenceServices, runtimeGateway } from "../src/gateway/runtime";
 import { startTracing } from "../src/llm/telemetry";
-import { SanitizedProfileSchema } from "../src/memory/honcho";
+import { ReplyStyleSchema } from "../src/memory/replyStyle";
 import { controlTools } from "../src/orchestrator/controlTools";
 import { connectRedis, taskQueue } from "../src/workers/queue";
-import { runDreamingCycle } from "../src/workers/cron";
+import { runIdleCompaction } from "../src/workers/cron";
 import { QueueEvents } from "bullmq";
-import { createTriggerQueue, startTriggerWorker } from "../src/proactive/triggers";
+import { createBenchmarkQueue, startBenchmarkWorker } from "../src/tests/dispatchBenchmark";
 import { startWorker } from "../src/workers/runner";
 
+const scenarios = ["fallback", "1", "2", "3", "4", "5", "recall", "proactive", "idle_compaction"] as const;
+const requested = new Set(Bun.argv.slice(2).map(name => name === "dreaming" ? "idle_compaction" : name));
+for (const name of requested) {
+  if (!scenarios.some(scenario => scenario === name)) {
+    console.error(`未知验收场景「${name}」，可选 ${scenarios.join(", ")}`);
+    process.exit(1);
+  }
+}
 const env = readGatewayEnv();
 assert(env.LLM_PRIMARY_MODEL.startsWith("ark:") && env.LLM_FALLBACK_MODEL.startsWith("ark:"), "Both models must use Ark");
 assert.notEqual(env.LLM_PRIMARY_MODEL, env.LLM_FALLBACK_MODEL, "Two distinct Ark model IDs are required");
-assert(env.HONCHO_BASE_URL && env.LANGFUSE_PUBLIC_KEY && env.LANGFUSE_SECRET_KEY, "Real Honcho and Langfuse must be configured");
-for (const endpoint of [env.HONCHO_BASE_URL, env.LANGFUSE_BASE_URL]) {
-  assert(["localhost", "127.0.0.1", "[::1]"].includes(new URL(endpoint).hostname), "Use the local Honcho and Langfuse instances");
+assert(env.HINDSIGHT_BASE_URL && env.LANGFUSE_PUBLIC_KEY && env.LANGFUSE_SECRET_KEY, "Real Hindsight and Langfuse must be configured");
+for (const endpoint of [env.HINDSIGHT_BASE_URL, env.LANGFUSE_BASE_URL]) {
+  assert(["localhost", "127.0.0.1", "[::1]"].includes(new URL(endpoint).hostname), "Use the local Hindsight and Langfuse instances");
 }
 
 const runId = `real-${crypto.randomUUID()}`;
 const startedAt = new Date().toISOString();
 const config = { ...env, REDIS_PREFIX: runId, WECHAT_APP_ID: undefined, WECHAT_APP_SECRET: undefined };
-const requested = new Set(Bun.argv.slice(2));
 const failures: string[] = [];
 const report = (event: string, data: object) => console.log(JSON.stringify({ runId, event, ...data }));
 const { db, close } = connectDatabase(env.DATABASE_URL);
 const redis = connectRedis(config);
-const tasks = taskQueue(config, redis);
+const tasks = taskQueue(config, redis, fixtureRegistry);
 const stopTracing = startTracing(env);
-const services = inferenceServices(env);
+const services = inferenceServices(config, redis);
 const worker = startWorker(db, config, tasks, undefined, services.models.primary);
-const honcho = new Honcho({ workspaceId: env.HONCHO_WORKSPACE_ID, apiKey: env.HONCHO_API_KEY,
-  baseURL: env.HONCHO_BASE_URL, timeout: 8000, maxRetries: 0 });
 let proactiveTaskId: string | undefined;
-let dreamedSessionId: string | undefined;
+let compactedSessionId: string | undefined;
 const expected = new Map<string, { generationId: string; taskId?: string; spans: string[] }>();
 
 report("start", { startedAt, primary: env.LLM_PRIMARY_MODEL, fallback: env.LLM_FALLBACK_MODEL,
-  summary: env.LLM_SUMMARY_MODEL ?? env.LLM_FALLBACK_MODEL, honcho: env.HONCHO_BASE_URL, langfuse: env.LANGFUSE_BASE_URL });
+  summary: env.LLM_SUMMARY_MODEL ?? env.LLM_FALLBACK_MODEL, hindsight: env.HINDSIGHT_BASE_URL, langfuse: env.LANGFUSE_BASE_URL });
 
 function gateway(overrides: Partial<GatewayEnv> = {}) {
   const { gateway, memory, summarize } = runtimeGateway({ ...config, ...overrides }, db, redis, tasks.dispatch);
@@ -151,7 +156,7 @@ function expectTrace(label: string, value: Turn, spans = ["gateway.turn", "llm.s
   expected.set(label, { generationId: value.generationId, taskId, spans });
 }
 
-async function run(name: string, action: () => Promise<void>) {
+async function run(name: typeof scenarios[number], action: () => Promise<void>) {
   if (requested.size && !requested.has(name)) return;
   try {
     await action();
@@ -170,7 +175,7 @@ let local: Gateway | undefined;
 
 try {
   await Promise.all([tasks.queue.waitUntilReady(), worker.worker.waitUntilReady()]);
-  assert((await fetch(new URL("/health", env.HONCHO_BASE_URL))).ok, "Honcho health check failed");
+  assert((await fetch(new URL("/health", env.HINDSIGHT_BASE_URL))).ok, "Hindsight health check failed");
   assert((await fetch(new URL("/api/public/health", env.LANGFUSE_BASE_URL))).ok, "Langfuse health check failed");
   local = gateway();
   const live = local;
@@ -201,7 +206,7 @@ try {
       expectTrace(`cache-${i}`, value);
 
       const row = await session(value.sessionId);
-      const assembled = await assemble(db, row, controlTools(db, row, tasks.dispatch, live.memory));
+      const assembled = await assemble(db, row, controlTools(db, row, tasks.dispatch, live.memory), tasks.dispatch.types);
       const serializedTools = await Promise.all(Object.entries(assembled.tools).map(async ([name, tool]) =>
         [name, tool.description, await asSchema(tool.inputSchema).jsonSchema]));
       const hash = createHash("sha256").update(JSON.stringify([assembled.instructions, serializedTools])).digest("hex");
@@ -215,47 +220,42 @@ try {
 
   await run("2", async () => {
     const account = runId + "-memory";
-    const peerId = "user-" + createHash("sha256").update(account).digest("hex");
     const synthetic = "我最近刚失业很焦虑，代号 juniper-614；平时喜欢周六去安静的独立书店。请记住：沟通时用中性语气、简洁回答、优先使用项目符号。请只回复已记录。";
     const cold = await turn(live, account, synthetic);
-    report("honcho_cold", evidence(cold));
+    report("hindsight_cold", evidence(cold));
     assert.equal(cold.status, "done");
     assert.equal((await session(cold.sessionId)).frozenMemorySnapshot, "");
-    expectTrace("honcho-cold", cold);
+    expectTrace("hindsight-cold", cold);
 
     const pollingStart = performance.now();
-    const peer = await honcho.peer(peerId);
-    const honchoSession = await honcho.session(cold.sessionId);
-    const derived = await waitFor(async () => {
-      const context = await peer.context();
-      const text = [context.representation, ...(context.peerCard ?? [])].join("\n");
-      return /juniper-614|失业|unemploy|job loss/i.test(text) ? text : undefined;
-    }, 45_000, "Honcho main derivation", 700);
-    const inferenceMs = Math.round(performance.now() - pollingStart);
-    const queue = await honchoSession.queueStatus();
-
     const mainRow = await session(cold.sessionId);
-    const mainMemory = await live.memory.getSnapshot(account, "main");
-    const assembledMain = await assemble(db, { ...mainRow, frozenMemorySnapshot: mainMemory }, controlTools(db, mainRow, tasks.dispatch, live.memory));
-    assert.match(String(assembledMain.instructions[1].content), /juniper-614|失业|unemploy|job loss/i);
-    assert(derived.length > 0);
-    const l2Start = performance.now();
+    await live.memory.flush(mainRow);
+    const mainMemory = await waitFor(async () => {
+      const snapshot = await live.memory.getSnapshot(account, "main");
+      return /juniper-614|失业|unemploy|job loss/i.test(snapshot) ? snapshot : undefined;
+    }, 45_000, "Hindsight main recall", 700);
+    const inferenceMs = Math.round(performance.now() - pollingStart);
+    const assembledMain = await assemble(db, { ...mainRow, frozenMemorySnapshot: mainMemory },
+      controlTools(db, mainRow, tasks.dispatch, live.memory), tasks.dispatch.types);
+    assert.match(JSON.stringify(assembledMain.instructions), /juniper-614|失业|unemploy|job loss/i);
+    const styleStart = performance.now();
     await waitFor(async () => await live.memory.getSnapshot(account, "side").catch(() => "") || undefined,
-      20_000, "Honcho sanitized profile", 500);
-    const l2ReadyWaitMs = Math.round(performance.now() - l2Start);
+      20_000, "reply preferences from the communication topic", 500);
+    const styleReadyWaitMs = Math.round(performance.now() - styleStart);
     const side = await turn(live, account, "简短回复当前沟通偏好。", { scopeType: "side", scopeId: "isolation-check" });
-    report("honcho_side_turn", evidence(side));
+    report("hindsight_side_turn", evidence(side));
     assert.equal(side.status, "done");
-    expectTrace("honcho-side", side);
+    expectTrace("hindsight-side", side);
 
     const sideRow = await session(side.sessionId);
-    const l2 = SanitizedProfileSchema.parse(JSON.parse(sideRow.frozenMemorySnapshot ?? ""));
-    assert.equal(l2.formatting, "bullets");
-    const assembledSide = await assemble(db, sideRow, controlTools(db, sideRow, tasks.dispatch, live.memory));
+    const style = ReplyStyleSchema.parse(JSON.parse(sideRow.frozenMemorySnapshot ?? ""));
+    assert.equal(style.formatting, "bullets");
+    const assembledSide = await assemble(db, sideRow, controlTools(db, sideRow, tasks.dispatch, live.memory),
+      tasks.dispatch.types);
     assert.doesNotMatch(JSON.stringify([assembledSide.instructions, assembledSide.messages]), /失业|焦虑|juniper-614|unemploy|job loss|anxiety/i);
     assert.notEqual(side.sessionId, cold.sessionId);
-    report("honcho_isolation", { derivationWaitMs: inferenceMs, l2ReadyWaitMs, queue, mainL1Present: true,
-      mainMemoryChars: mainMemory.length, sideL2: l2, sideL1Present: false, coldSnapshotEmpty: true });
+    report("hindsight_isolation", { derivationWaitMs: inferenceMs, styleReadyWaitMs, mainL1Present: true,
+      mainMemoryChars: mainMemory.length, sideStyle: style, sideL1Present: false, coldSnapshotEmpty: true });
   });
 
   const instruction = "请立即使用 dispatch_async_task，任务类型 mock_slow_research，标题“真实联调”，payload 只有 topic 和 durationSeconds，topic 为 smoke research，durationSeconds 为 10。";
@@ -366,9 +366,9 @@ try {
     ]).returning();
     for (const [row, marker] of [[main, "Amber Almanac"], [side, "Silver Atlas"]] as const) {
       local!.memory.ingestTurnAsync(row, "Our public library display title is " + marker + ".", "Recorded.");
-      await local!.memory.flush(row, []);
+      await local!.memory.flush(row);
       await waitFor(async () => (await local!.memory.recall(row, "public library display title")).includes(marker) || undefined,
-        45_000, "Honcho searchable public title", 1000);
+        45_000, "Hindsight searchable public title", 1000);
       const value = await turn(local!, account, "Which book did we choose for the public library display? Use recall_memory to look up the public display title, then answer with the title.",
         row.scopeType === "main" ? { scopeType: "main" } : { scopeType: "side", scopeId: row.scopeId });
       assert.equal(value.status, "done");
@@ -384,8 +384,8 @@ try {
 
   await run("proactive", async () => {
     const prefix = config.REDIS_PREFIX;
-    const triggers = createTriggerQueue(redis, prefix);
-    const gate = startTriggerWorker({ db, redis, prefix, model: services.models.gate, memory: services.memory, dispatch: tasks.dispatch });
+    const triggers = createBenchmarkQueue(redis, prefix);
+    const gate = startBenchmarkWorker({ db, redis, prefix, model: services.models.gate, memory: services.memory, dispatch: tasks.dispatch });
     const events = new QueueEvents(triggers.queue.name, { prefix: prefix + ":bull", connection: { url: config.REDIS_URL } });
     try {
       await Promise.all([gate.worker.waitUntilReady(), events.waitUntilReady()]);
@@ -413,8 +413,8 @@ try {
       await gate.close(); await events.close(); await triggers.queue.close();
     }
   });
-  await run("dreaming", async () => {
-    const account = runId + "-dreaming";
+  await run("idle_compaction", async () => {
+    const account = runId + "-idle-compaction";
     const endpoint = local!;
     const cold = await turn(endpoint, account, "我是测试读者 juniper-739。我的沟通偏好是中性语气、简洁回答、使用项目符号。请只回复 OK。");
     assert.equal(cold.status, "done");
@@ -422,37 +422,31 @@ try {
     assert.equal(next.status, "done");
     await endpoint.memory.drain();
     await waitFor(async () => (await endpoint.memory.getSnapshot(account, "main")).includes("juniper-739") || undefined,
-      60_000, "Dreaming main memory derivation", 700);
+      60_000, "Idle compaction main memory derivation", 700);
     const before = await session(cold.sessionId);
     const threshold = Math.ceil(before.lastEstimatedTokens * 1.5);
-    const hash = createHash("sha256").update(account).digest("hex");
-    const peer = await honcho.peer("profile-" + hash);
-    const profileSession = "public-profile-" + hash;
-    await peer.conclusions.create({ content: JSON.stringify({ tone: "formal", detail: "detailed", formatting: "paragraphs" }),
-      sessionId: profileSession });
-    const profilesBefore = await peer.conclusions.list({ session: profileSession });
-    assert(profilesBefore.total > 1, "Expected conflicting conclusions before Dreaming");
+    const online = ReplyStyleSchema.parse(JSON.parse(await endpoint.memory.getSnapshot(account, "side")));
+    assert.equal(online.formatting, "bullets");
     const callbacks: string[] = [];
-    const outcome = await runDreamingCycle({ db, redis, prefix: runId, memory: endpoint.memory, summarize: endpoint.summarize,
+    const outcome = await runIdleCompaction({ db, redis, prefix: runId, memory: endpoint.memory, summarize: endpoint.summarize,
       threshold, keepRecentTokens: 1, userIds: [account], now: new Date(Date.now() + 5 * 3_600_000),
-      async onUserDreamed(id) { callbacks.push(id); } });
-    assert.deepEqual(outcome, { profilesRefreshed: 1, compacted: 1, busy: 0, failed: 0 });
+      async onIdleCompacted(id) { callbacks.push(id); } });
+    assert.deepEqual(outcome, { compacted: 1, busy: 0, failed: 0 });
     assert.deepEqual(callbacks, [account]);
     const after = await session(before.id);
     assert.match(after.compactionSummary ?? "", /已完成事项与关键结论/);
     assert.match(after.frozenMemorySnapshot ?? "", /juniper-739/);
-    const profiles = await peer.conclusions.list({ session: profileSession });
-    assert.equal(profiles.total, 1);
-    const l2 = SanitizedProfileSchema.parse(JSON.parse(await endpoint.memory.getSnapshot(account, "side")));
-    assert.deepEqual(l2, JSON.parse(profiles.items[0].content));
-    assert.equal(l2.formatting, "bullets");
+    const style = ReplyStyleSchema.parse(JSON.parse(await endpoint.memory.getSnapshot(account, "side")));
+    assert.deepEqual(style, online);
+    assert.equal(style.detail, "concise");
+    assert.equal(style.formatting, "bullets");
     const rows = await sessionRows(before.id);
     atomicUnits(rows.filter(row => row.isCompacted));
     atomicUnits(rows.filter(row => !row.isCompacted));
-    dreamedSessionId = after.id;
-    report("dreaming", { ...outcome, sessionId: after.id, threshold, tokensBefore: before.lastEstimatedTokens,
+    compactedSessionId = after.id;
+    report("idle_compaction", { ...outcome, sessionId: after.id, threshold, tokensBefore: before.lastEstimatedTokens,
       summaryChars: after.compactionSummary!.length, snapshotChars: after.frozenMemorySnapshot!.length,
-      profilesBefore: profilesBefore.total, profileCount: profiles.total, l2, archivedRows: rows.filter(row => row.isCompacted).length });
+      online, style, archivedRows: rows.filter(row => row.isCompacted).length });
   });
 
 } finally {
@@ -466,7 +460,7 @@ try {
 type Span = { id: string; traceId: string; name: string; model?: string; parentObservationId?: string;
   metadata?: Record<string, string>; usageDetails?: Record<string, number>; inputUsage?: number; outputUsage?: number;
   level?: string; statusMessage?: string };
-if (expected.size || dreamedSessionId || proactiveTaskId) {
+if (expected.size || compactedSessionId || proactiveTaskId) {
   try {
     const url = new URL("/api/public/v2/observations", env.LANGFUSE_BASE_URL);
     url.search = new URLSearchParams({ fields: "core,basic,metadata,model,usage", limit: "250", fromStartTime: startedAt }).toString();
@@ -480,8 +474,8 @@ if (expected.size || dreamedSessionId || proactiveTaskId) {
         if (!data.some(s => s.name === "llm.proactive_gate" && s.metadata?.taskId === proactiveTaskId && s.level !== "ERROR")) return;
         if (!parent || data.filter(s => s.name === "llm.worker" && s.parentObservationId === parent.id && s.traceId === parent.traceId).length < 2) return;
       }
-      if (dreamedSessionId && !data.some(span => span.name === "llm.summary" &&
-        span.metadata?.source === "dreaming" && span.metadata?.sessionId === dreamedSessionId && span.level !== "ERROR")) return;
+      if (compactedSessionId && !data.some(span => span.name === "llm.summary" &&
+        span.metadata?.source === "idle_compaction" && span.metadata?.sessionId === compactedSessionId && span.level !== "ERROR")) return;
       return [...expected.values()].every(({ generationId, spans }) => {
         const root = data.find((span) => span.name === "gateway.turn" && span.metadata?.generationId === generationId);
         return root && spans.every((name) => data.some((span) => span.traceId === root.traceId && span.name === name));
@@ -493,9 +487,9 @@ if (expected.size || dreamedSessionId || proactiveTaskId) {
       const gate = observations.find(s => s.name === "llm.proactive_gate" && s.metadata?.taskId === proactiveTaskId)!;
       report("react_trace", { traceId: parent.traceId, gateTraceId: gate.traceId, gateModel: gate.model, steps: observations.filter(s => s.parentObservationId === parent.id && s.name === "llm.worker").length });
     }
-    if (dreamedSessionId) {
-      const summary = observations.find(span => span.name === "llm.summary" && span.metadata?.sessionId === dreamedSessionId && span.metadata?.source === "dreaming")!;
-      report("dreaming_trace", { traceId: summary.traceId, model: summary.model, usage: summary.usageDetails });
+    if (compactedSessionId) {
+      const summary = observations.find(span => span.name === "llm.summary" && span.metadata?.sessionId === compactedSessionId && span.metadata?.source === "idle_compaction")!;
+      report("idle_compaction_trace", { traceId: summary.traceId, model: summary.model, usage: summary.usageDetails });
     }
     for (const [label, record] of expected) {
       const root = observations.find((span) => span.name === "gateway.turn" && span.metadata?.generationId === record.generationId)!;

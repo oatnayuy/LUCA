@@ -35,7 +35,7 @@ export function markdown(data: Results) {
   const old = candidates.filter(a => a.stale && (!a.complete || a.stale < a.complete));
   const lines: string[] = [];
   const line = (...text: string[]) => lines.push(...text);
-  line("# LUCABot 长期记忆评测", "", data.time + " · " + data.model + " · " + data.runId, "",
+  line("# LUCA 长期记忆评测", "", data.time + " · " + data.model + " · " + data.runId, "",
     "同一位合成用户在 2026-09-12 至 2026-12-12 的 500 轮对话，交错推进 10 个项目。另用两名合成用户检验长期记忆、短期窗口、共享偏好和临时会话的边界。", "",
     "## 先看结果", "",
     "- 给完整召回时答对 " + ratio(successes(3), total) + "，闭卷 " + ratio(successes(0), total) +

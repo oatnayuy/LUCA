@@ -1,4 +1,4 @@
-name: lucabot-services
+name: ${LUCA_STACK_ID:-luca}-services
 
 services:
   services-redis:
@@ -100,14 +100,14 @@ services:
     environment:
       <<: *langfuse
       NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET:?required}
-      LANGFUSE_INIT_ORG_ID: lucabot-local-org
-      LANGFUSE_INIT_ORG_NAME: LUCABot Local
-      LANGFUSE_INIT_PROJECT_ID: lucabot-local
-      LANGFUSE_INIT_PROJECT_NAME: LUCABot
+      LANGFUSE_INIT_ORG_ID: ${LUCA_STACK_ID:-luca}-local-org
+      LANGFUSE_INIT_ORG_NAME: LUCA Local
+      LANGFUSE_INIT_PROJECT_ID: ${LUCA_STACK_ID:-luca}-local
+      LANGFUSE_INIT_PROJECT_NAME: LUCA
       LANGFUSE_INIT_PROJECT_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:?required}
       LANGFUSE_INIT_PROJECT_SECRET_KEY: ${LANGFUSE_SECRET_KEY:?required}
       LANGFUSE_INIT_USER_EMAIL: ${LANGFUSE_LOCAL_EMAIL:?required}
-      LANGFUSE_INIT_USER_NAME: LUCABot Local
+      LANGFUSE_INIT_USER_NAME: LUCA Local
       LANGFUSE_INIT_USER_PASSWORD: ${LANGFUSE_LOCAL_PASSWORD:?required}
 
 volumes:

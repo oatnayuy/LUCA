@@ -10,7 +10,7 @@ import type { ModelV4 } from "../llm/provider";
 import type { MemoryProvider } from "../memory/interface";
 import { connectRedis, taskQueue } from "../workers/queue";
 
-const authSecret = "local-integration-test-only-secret-lucabot";
+const authSecret = "local-integration-test-only-secret-luca";
 export const main = { scopeType: "main" } as const;
 
 export async function gatewayFixture(model: ModelV4, memory: MemoryProvider = {
@@ -24,7 +24,7 @@ export async function gatewayFixture(model: ModelV4, memory: MemoryProvider = {
     REDIS_URL: process.env.TEST_REDIS_URL ?? "redis://127.0.0.1:16391",
     REDIS_PREFIX: `test-${crypto.randomUUID()}`,
   };
-  const { db, close } = connectDatabase(process.env.TEST_DATABASE_URL ?? "postgres://lucabot:lucabot@127.0.0.1:15491/lucabot");
+  const { db, close } = connectDatabase(process.env.TEST_DATABASE_URL ?? "postgres://luca:luca@127.0.0.1:15491/luca");
   const userId = crypto.randomUUID();
   const redis = connectRedis(env);
   const tasks = taskQueue(env, redis, fixtureRegistry);
@@ -46,7 +46,7 @@ export async function gatewayFixture(model: ModelV4, memory: MemoryProvider = {
   }
   const url = addServer();
   const headersFor = async (id = userId) => ({
-    Authorization: `Bearer ${await sign({ sub: id, aud: "lucabot", exp: Math.floor(Date.now() / 1000) + 120 }, authSecret, "HS256")}`,
+    Authorization: `Bearer ${await sign({ sub: id, aud: "luca", exp: Math.floor(Date.now() / 1000) + 120 }, authSecret, "HS256")}`,
     "Content-Type": "application/json",
   });
   const headers = await headersFor();

@@ -16,7 +16,7 @@ const services = Object.fromEntries([
   "LANGFUSE_SALT", "LANGFUSE_ENCRYPTION_KEY", "LANGFUSE_NEXTAUTH_SECRET",
   "CLICKHOUSE_PASSWORD", "MINIO_PASSWORD", "LANGFUSE_LOCAL_PASSWORD",
 ].map((name) => [name, secret()]));
-services.LANGFUSE_LOCAL_EMAIL = "lucabot-local@example.test";
+services.LANGFUSE_LOCAL_EMAIL = "luca-local@example.test";
 
 const settings = {
   AUTH_SECRET: (process.env.AUTH_SECRET?.length ?? 0) >= 32 ? process.env.AUTH_SECRET! : secret(),

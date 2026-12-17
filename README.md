@@ -1,4 +1,4 @@
-# LUCABot
+# LUCA
 
 Bun 1.4+、Hono 和 AI SDK v7 驱动的会话运行时。一个用户拥有一个 main 会话，以及按 `scopeId` 隔离的多个 side 会话。Gateway 按会话执行防抖、抢占和流式回放。Worker 独立消费 BullMQ 任务。
 
@@ -7,10 +7,12 @@ Bun 1.4+、Hono 和 AI SDK v7 驱动的会话运行时。一个用户拥有一�
 ```sh
 brew install bun
 bun install --frozen-lockfile
+test -f .env || cp .env.example .env
 docker compose up -d --wait
-DATABASE_URL=postgres://lucabot:lucabot@127.0.0.1:15491/lucabot bun run db:migrate
-cp .env.example .env
+bun run db:migrate
 ```
+
+已有部署请保留原来的 `DATABASE_URL` 和 `REDIS_PREFIX`，避免切换数据库、队列和记忆分区。若原 Compose 项目名不同，在本地 `.env` 中将 `LUCA_STACK_ID` 设为原基础服务项目名，并按原数据库设置 `LUCA_DB_USER`、`LUCA_DB_PASSWORD`、`LUCA_DB_NAME` 和 `TEST_DATABASE_URL`。网关升级后需用新的 `aud` 重新签发令牌。
 
 在 `.env` 填入方舟 `ARK_API_KEY`，也可沿用 `API_KEY`。将 `SILICONFLOW_API_KEY_FILE` 设为本机硅基流动密钥文件的绝对路径，文件内只放密钥。Docker 启动时将该文件只读挂载给 Hindsight。首次本地部署时运行初始化脚本，生成网关密钥、Langfuse 项目和登录凭据。已有 `.env.services` 时跳过初始化。
 
@@ -40,12 +42,12 @@ bun run worker
 
 ## 调用接口
 
-所有接口接收 `Authorization: Bearer <JWT>`。接入方使用 `AUTH_SECRET` 签发 HS256 JWT，包含 `sub`（用户 ID）、`aud: "lucabot"` 和 `exp`。本地可以签发一个短期令牌。
+所有接口接收 `Authorization: Bearer <JWT>`。接入方使用 `AUTH_SECRET` 签发 HS256 JWT，包含 `sub`（用户 ID）、`aud: "luca"` 和 `exp`。本地可以签发一个短期令牌。
 
 ```sh
-LUCABOT_TOKEN=$(bun -e 'import { sign } from "hono/jwt"; console.log(await sign({sub:"local-demo",aud:"lucabot",exp:Math.floor(Date.now()/1000)+600}, process.env.AUTH_SECRET!, "HS256"))')
+LUCA_TOKEN=$(bun -e 'import { sign } from "hono/jwt"; console.log(await sign({sub:"local-demo",aud:"luca",exp:Math.floor(Date.now()/1000)+600}, process.env.AUTH_SECRET!, "HS256"))')
 curl -N http://127.0.0.1:3000/chat/stream \
-  -H "Authorization: Bearer $LUCABOT_TOKEN" \
+  -H "Authorization: Bearer $LUCA_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"scope":{"scopeType":"main"},"text":"请交后台检查草稿的时间矛盾「周三交稿，周四才开写」。"}'
 ```

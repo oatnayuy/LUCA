@@ -107,7 +107,7 @@ type ChatOptions = {
   onDelta?: (turn: Turn) => void; start?: number;
 };
 async function perform(close: Array<() => Promise<unknown> | void>) {
-  print("# LUCABot · 七幕真实对话回放");
+  print("# LUCA · 七幕真实对话回放");
   note("正在连接本地 Postgres、Redis 和 BullMQ。完整演示通常需要约 3～5 分钟，Hindsight 派生较慢时会更久。成功结束后回放保存至 " + output + "；实时运行日志为 " + logPath + "。");
   const env = readGatewayEnv();
   for (const url of [env.DATABASE_URL, env.REDIS_URL, env.HINDSIGHT_BASE_URL]) {
@@ -215,7 +215,7 @@ async function perform(close: Array<() => Promise<unknown> | void>) {
     }, "Worker 完成");
   }
   async function request(account: string, endpoint: Endpoint, path: string, body?: object) {
-    const jwt = await sign({ sub: account, aud: "lucabot", exp: Math.floor(Date.now() / 1000) + 300 }, env.AUTH_SECRET, "HS256");
+    const jwt = await sign({ sub: account, aud: "luca", exp: Math.floor(Date.now() / 1000) + 300 }, env.AUTH_SECRET, "HS256");
     return fetch(new URL(path, endpoint.url), { method: body ? "POST" : "GET",
       headers: { Authorization: "Bearer " + jwt, "Content-Type": "application/json" },
       body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(90_000) });
@@ -267,7 +267,7 @@ async function perform(close: Array<() => Promise<unknown> | void>) {
     const meters = usage.get(t.id) ?? [];
     const known = meters.length > 0 && meters.every(m => m.input !== undefined && m.read !== undefined);
     const cache = known ? meters.reduce((v, m) => v + m.read!, 0) + "/" + meters.reduce((v, m) => v + m.input!, 0) + " tokens" : "供应商未完整回报";
-    print("🤖 **LUCABot**　[首字 " + seconds(t.first) + " | 总耗时 " + seconds(t.total) + " | 缓存命中 " + cache + "]\n\n" + quote(t.text));
+    print("🤖 **LUCA**　[首字 " + seconds(t.first) + " | 总耗时 " + seconds(t.total) + " | 缓存命中 " + cache + "]\n\n" + quote(t.text));
   }
   async function chat(account: string, text: string, opt: ChatOptions = {}) {
     user(text);

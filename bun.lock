@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "lucabot",
+      "name": "luca",
       "dependencies": {
         "@ai-sdk/anthropic": "^4.0.0",
         "@ai-sdk/openai": "^4.0.0",

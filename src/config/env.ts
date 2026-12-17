@@ -12,7 +12,7 @@ export const readDatabaseUrl = () => databaseUrl.parse(process.env.DATABASE_URL)
 const core = z.object({
   DATABASE_URL: databaseUrl,
   REDIS_URL: url("redis:", "rediss:"),
-  REDIS_PREFIX: z.string().regex(/^[a-zA-Z0-9_-]+$/).default("lucabot"),
+  REDIS_PREFIX: z.string().regex(/^[a-zA-Z0-9_-]+$/).default("luca"),
   LANGFUSE_BASE_URL: url("http:", "https:").default("https://cloud.langfuse.com"),
   LANGFUSE_PUBLIC_KEY: z.string().min(1).optional(),
   LANGFUSE_SECRET_KEY: z.string().min(1).optional(),

@@ -24,7 +24,7 @@ const chatInput = z.object({
 });
 const jwtClaims = z.object({
   sub: z.string().regex(/^[A-Za-z0-9_.:@-]{1,128}$/),
-  aud: z.literal("lucabot"),
+  aud: z.literal("luca"),
   exp: z.number().int(),
 });
 const generationId = z.uuid();

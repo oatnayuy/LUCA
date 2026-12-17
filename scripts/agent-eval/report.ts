@@ -26,7 +26,7 @@ export async function publish(dir: string, a: Assessment) {
   const provenance = Bun.file(dir + "/provenance.json");
   const origin = await provenance.exists() ? await provenance.json() : null;
   const report = [
-    "# LUCABot Agent 评估报告",
+    "# LUCA Agent 评估报告",
     "**" + (unblocked ? "满足本次试行门槛" : "未达本次试行门槛") + "。** 首次作答时，工具过程、交付、检索词和格式全部通过 " + share(s.initial) +
       "。同一组核心用例独立运行三次，三次都过的有 " + share(s.stable.all) + "。",
     "记录于 " + new Date(cfg.date).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" }) +

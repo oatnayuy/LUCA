@@ -36,7 +36,7 @@ test("a compaction boundary inside a reply retains its question and tool steps",
 });
 
 test("compaction preserves complete tool units and the frozen prompt prefix", async () => {
-  const { db, close } = connectDatabase(process.env.TEST_DATABASE_URL ?? "postgres://lucabot:lucabot@127.0.0.1:15491/lucabot");
+  const { db, close } = connectDatabase(process.env.TEST_DATABASE_URL ?? "postgres://luca:luca@127.0.0.1:15491/luca");
   const userId = crypto.randomUUID();
   const [session] = await db.insert(sessions).values({
     userId, scopeType: "main", scopeId: "default", frozenMemorySnapshot: "first snapshot",

@@ -67,7 +67,7 @@ type Scope = { scopeType: "main" } | { scopeType: "side"; scopeId: string };
 type Turn = { generationId: string; sessionId: string; account: string; status: string; firstDeltaMs: number; totalMs: number; completedAt: number; text: string };
 
 async function auth(account: string) {
-  const jwt = await sign({ sub: account, aud: "lucabot", exp: Math.floor(Date.now() / 1000) + 300 }, env.AUTH_SECRET, "HS256");
+  const jwt = await sign({ sub: account, aud: "luca", exp: Math.floor(Date.now() / 1000) + 300 }, env.AUTH_SECRET, "HS256");
   return { Authorization: `Bearer ${jwt}`, "Content-Type": "application/json" };
 }
 
@@ -181,7 +181,7 @@ try {
   const live = local;
 
   await run("fallback", async () => {
-    const fallback = gateway({ LLM_PRIMARY_MODEL: "ark:lucabot-smoke-deliberately-unavailable", REDIS_PREFIX: runId + "-fallback" });
+    const fallback = gateway({ LLM_PRIMARY_MODEL: "ark:luca-smoke-deliberately-unavailable", REDIS_PREFIX: runId + "-fallback" });
     try {
       const value = await turn(fallback, runId + "-fallback", "Please reply with the word FALLBACK only.");
       assert.equal(value.status, "done");

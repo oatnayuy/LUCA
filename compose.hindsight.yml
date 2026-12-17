@@ -1,4 +1,4 @@
-name: lucabot-hindsight
+name: ${LUCA_STACK_ID:-luca}-hindsight
 services:
   ark:
     restart: unless-stopped

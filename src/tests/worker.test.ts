@@ -84,7 +84,7 @@ test("BullMQ runs replacement work, records timeouts, and leaves cancelled work 
     REDIS_URL: process.env.TEST_REDIS_URL ?? "redis://127.0.0.1:16391",
     REDIS_PREFIX: `test-${crypto.randomUUID()}`,
   };
-  const { db, close } = connectDatabase(process.env.TEST_DATABASE_URL ?? "postgres://lucabot:lucabot@127.0.0.1:15491/lucabot");
+  const { db, close } = connectDatabase(process.env.TEST_DATABASE_URL ?? "postgres://luca:luca@127.0.0.1:15491/luca");
   const userId = crypto.randomUUID();
   const [session] = await db.insert(sessions).values({ userId, scopeType: "main", scopeId: "default" }).returning();
   const redis = connectRedis(env);

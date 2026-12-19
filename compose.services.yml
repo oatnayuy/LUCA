@@ -29,7 +29,7 @@ services:
       timeout: 3s
       retries: 12
   clickhouse:
-    image: clickhouse/clickhouse-server:26.3.62.3
+    image: clickhouse/clickhouse-server:26.11.20.21
     restart: unless-stopped
     user: "101:101"
     environment:

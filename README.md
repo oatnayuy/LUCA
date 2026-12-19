@@ -1,12 +1,49 @@
 # LUCA
 
-LUCA is a TypeScript backend for conversational AI agents. It streams responses over HTTP, maintains long-term memory for each conversation, and runs background tasks that can outlast a client connection.
+[![CI](https://github.com/oatnayuy/LUCA/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/oatnayuy/LUCA/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/oatnayuy/LUCA)](https://github.com/oatnayuy/LUCA/releases/latest)
+[![Bun 1.4 or later](https://img.shields.io/badge/Bun-1.4%2B-171717)](https://bun.sh/)
+[![MIT License](https://img.shields.io/badge/license-MIT-287653)](LICENSE)
 
-For example, a user can request a document review, continue chatting, and close the application before the review finishes. LUCA saves the result and its inbox notification in a single PostgreSQL transaction. When the user returns, the client can retrieve the review without resubmitting the document.
+LUCA is a TypeScript backend for conversational AI agents. It provides resumable response streams, long-term memory scoped to each conversation, and background tasks that can outlast a client connection.
+
+A user can request a document review, continue chatting, and close the application before the review finishes. LUCA saves the result and its inbox notification in a single PostgreSQL transaction. When the user returns, the client can retrieve the review without resubmitting the document.
+
+## Offline demo
+
+Install [Bun](https://bun.sh/) 1.4 or later. After dependency installation, the demo runs without network access, API keys, Docker, or a database.
+
+```sh
+git clone https://github.com/oatnayuy/LUCA.git
+cd LUCA
+bun install --frozen-lockfile
+bun run demo
+```
+
+The demo queues a schedule review and asks who approves releases. Only the main conversation has that information. While the client is disconnected, the worker verifies the line count. On return, the client reads and acknowledges the review.
+
+![Terminal recording of the offline demo. The side conversation lacks the approval contact. The worker verifies two lines and the returning client reads the scheduling conflict.](docs/assets/demo.gif)
+
+The [demo](scripts/demo.ts) runs LUCA's orchestration loop, skill validation, memory key selection, and worker completion checks. It scripts the model and client and keeps the queue, memory banks, and inbox in memory. The recording includes pauses for readability. See the [HTTP walkthrough](docs/walkthrough.md) for responses captured with the gateway, PostgreSQL, Redis, and BullMQ.
 
 ## Architecture
 
-LUCA runs as two Bun processes. The [HTTP gateway](src/index.ts) uses Hono and the AI SDK to stream responses and coordinate tool calls. The [worker](src/worker.ts) consumes BullMQ jobs, processes scheduled follow-ups, and performs maintenance.
+The [HTTP gateway](src/index.ts) uses Hono and the AI SDK to stream responses and coordinate tool calls. A separate [worker](src/worker.ts) runs skills, scheduled follow-ups, and optional memory maintenance. Both processes run on Bun.
+
+```mermaid
+flowchart TB
+    Client["Client application"] <-->|HTTP and SSE| Gateway["Hono gateway"]
+    Gateway <-->|Chat history| Database[("PostgreSQL")]
+    Gateway <-->|Leases and replay| Cache[("Redis")]
+    Gateway <-->|Generation| Models["Model providers"]
+    Gateway <-->|Write and recall| Memory["Hindsight"]
+    Database <-->|Tasks and inbox| Worker["Background worker"]
+    Cache <-->|BullMQ jobs| Worker
+    Models <-->|Inference| Worker
+    Memory <-->|Recall and maintenance| Worker
+```
+
+See the [conversation lifecycle](docs/architecture.md#conversation-lifecycle) for interruption and replay, and the [memory architecture](docs/architecture.md#memory-architecture) for retrieval, isolation, and Dreaming.
 
 | Capability | Behavior |
 | --- | --- |
@@ -66,10 +103,12 @@ LUCA_TOKEN=$(bun -e '
 curl -N http://127.0.0.1:3000/chat/stream \
   -H "Authorization: Bearer $LUCA_TOKEN" \
   -H 'Content-Type: application/json' \
-  -d '{"scope":{"scopeType":"main"},"text":"Count the characters in the word LUCA."}'
+  -d '{"scope":{"scopeType":"main"},"text":"Review this schedule in the background. Identify the scheduling conflict, count the lines, and return a JSON object with finding and lines.\n09:00  Publish the release\n10:00  Approve the release"}'
 ```
 
 The first `ready` event contains a `sessionId` and a `generationId`. Read the answer from `delta` events until the stream ends with `done`, `interrupted`, or `failed`. In an application, issue tokens on a trusted server and keep `AUTH_SECRET` out of client code.
+
+A `done` event ends the chat response. The review can still be pending. Follow the [walkthrough](docs/walkthrough.md#2-resume-a-response) to resume a stream and retrieve the completed review.
 
 ## HTTP API
 
@@ -94,10 +133,14 @@ bun run eval:agent
 
 The test suite uses a migrated PostgreSQL database and Redis with local substitutes for models and Hindsight. The evaluation command validates the case definitions offline. [Continuous integration](.github/workflows/ci.yml) runs these checks and tests the Python judge with mocked providers. Live evaluation runs separately and requires model credentials and a Python environment.
 
+The [benchmark report](BENCHMARKS.md) covers a historical v2 run, including retrieval quality, latency, and failed checks. It recorded 126/145 first-attempt passes and 17/24 cases that passed all three attempts. Both fell below the 90% target. The run predates v0.1.0.
+
 ## Documentation
 
 | Guide | Topics |
 | --- | --- |
+| [Architecture](docs/architecture.md) | System components, streaming lifecycle, and memory diagrams |
+| [HTTP walkthrough](docs/walkthrough.md) | Review submission, SSE replay, and inbox acknowledgment |
 | [Runtime and deployment](docs/runtime.md) | Provider settings, upgrades, stream recovery, and task delivery |
 | [Skills and workers](docs/skills.md) | Built-in skills, task payloads, and completion checks |
 | [Long-term memory](docs/memory.md) | Topic extraction, retrieval, and scheduled maintenance |
@@ -106,7 +149,7 @@ The test suite uses a migrated PostgreSQL database and Redis with local substitu
 
 ## Contributing
 
-Include a regression test for changes to runtime behavior and run the [local checks](#testing-and-evaluation) before opening a pull request. Use synthetic conversations for examples and tests. Keep credentials, personal data, and raw evaluation reports out of commits and issue descriptions.
+Read the [contribution guide](CONTRIBUTING.md) and [code of conduct](CODE_OF_CONDUCT.md) before opening an issue or pull request. Use the [security policy](SECURITY.md) to report a vulnerability privately. See the [changelog](CHANGELOG.md) for release history.
 
 ## License
 

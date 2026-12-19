@@ -13,11 +13,11 @@ const search = (text: string) => new MockLanguageModelV4({ doStream: [
   modelStream(call("recall_memory", { query: "查以前的记录" }), finish("tool-calls")), reply(text),
 ] });
 
-test("the frozen fixtures, original question banks, recordings and repeat cohort stay at de63fb2", async () => {
+test("the frozen fixtures, original question banks, recordings and repeat cohort stay at 05a747f", async () => {
   // Include the validator code. A JSON snapshot of a Zod schema would miss custom refinements.
   const digest = (data: string) => new Bun.CryptoHasher("sha256").update(data).digest("hex");
   for (const [file, hash] of Object.entries({
-    "agent-eval/legacy.ts": "51d01995ef23ef984338601cfb288ee3414152dfe46e0cf8bf906742aa34f0b4",
+    "agent-eval/legacy.ts": "9bae4ec7e0c6539e52efc4b5167d2c34418d16d3c5290eefcabe71c129f9325c",
     "agent-eval/replay.json": "a663238e6a4eae331c1b0518f25ff4ec6bce1b8db039b1aadbede74b33e7bc3d",
     "memory-eval/holdout.ts": "f715c98303773a935890d8ca2d6dd7ed79e2b6cbadd5742a4eea809f73aca2bc",
     "memory-eval/probes.ts": "60ed18a99f92d43ba2e056b13c4eb4e0ca05c264dc2838a0c3e3ff130e50f437",

@@ -1,0 +1,27 @@
+name: Feature request
+description: Propose a change to LUCA and describe who would benefit.
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: Use synthetic examples and omit private conversations, credentials, and traces.
+  - type: textarea
+    id: use-case
+    attributes:
+      label: Use case
+      description: What are you trying to do, and where does the current behavior fall short?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the expected outcome. An example request, response, or test is helpful.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives and trade-offs
+      description: Mention workarounds, compatibility concerns, or effects on privacy and cost.

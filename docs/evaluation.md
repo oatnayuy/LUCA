@@ -5,11 +5,13 @@ Run commands from the repository root. The [quick start](../README.md#quick-star
 ## Local checks
 
 ```sh
+bun run demo
 bun run check
 bun test
 bun run eval:agent
 ```
 
+- `bun run demo` runs the [offline scenario](../README.md#offline-demo) with a scripted model and in-memory services. It checks task dispatch, scoped recall, worker evidence, and inbox acknowledgment.
 - `bun run check` runs the TypeScript compiler without emitting files.
 - `bun test` exercises the gateway, worker, storage, and evaluation code. It uses real Bun HTTP servers, PostgreSQL, Redis, and BullMQ, with local substitutes for models and Hindsight. Set `TEST_DATABASE_URL` and `TEST_REDIS_URL` to use separate test services. To migrate a custom test database, run `DATABASE_URL="$TEST_DATABASE_URL" bun run db:migrate` with `TEST_DATABASE_URL` exported in the shell.
 - `bun run eval:agent` validates the cases, assembled context, and tool availability offline. It requires only installed dependencies. It produces no model quality scores.
@@ -41,7 +43,7 @@ Open `reports/agent-<id>/report.md` for the summary and `cases.md` for individua
 - Fixed evidence cases test how the agent answers from supplied material. Use `bun run eval:recall --live` to compare those cases with retrieval from Hindsight.
 - Compare time to first text, total response time, and token use within the same scenario. Gateway timings include HTTP and batching overhead.
 
-The [detailed evaluation guide in Chinese](../scripts/agent-eval/README.md) documents thresholds, case groups, resuming a run, and recalculating scores from saved evidence.
+The [agent evaluation reference](../scripts/agent-eval/README.md) documents thresholds, case groups, resuming a run, and recalculating scores from saved evidence. The [benchmark report](../BENCHMARKS.md) shows how to interpret a historical run, including failed checks. For prompt comparisons and individual cases, see the [multi-turn conversation evaluation](../scripts/conversation-eval/README.md).
 
 ## Service smoke tests
 

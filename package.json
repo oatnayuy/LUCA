@@ -1,5 +1,6 @@
 {
   "name": "luca",
+  "version": "0.1.0",
   "description": "A TypeScript backend for conversational AI agents with resumable streaming, scoped long-term memory, and durable background tasks.",
   "license": "MIT",
   "repository": {
@@ -16,6 +17,7 @@
     "worker": "bun src/worker.ts",
     "check": "tsc --noEmit",
     "test": "bun test",
+    "demo": "bun --no-env-file scripts/demo.ts",
     "demo:transcript": "bun scripts/demo-transcript.ts",
     "dreaming": "bun scripts/dreaming.ts",
     "eval:dreaming:language": "bun scripts/eval-dream-language.ts",

@@ -1,0 +1,50 @@
+name: Bug report
+description: Report a reproducible problem with LUCA.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use synthetic messages and remove secrets, user identifiers, and private traces.
+        For a suspected vulnerability, [report it privately](https://github.com/oatnayuy/LUCA/security/advisories/new).
+  - type: input
+    id: version
+    attributes:
+      label: LUCA release or commit
+      placeholder: v0.1.0
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Include your operating system, Bun version, and relevant service or model versions.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Include a minimal command, request, or test and any required setup.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Observed behavior
+      description: Include the failure frequency if the problem is intermittent.
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Relevant output
+      description: Share only a short, redacted excerpt.
+      render: text

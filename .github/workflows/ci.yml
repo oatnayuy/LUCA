@@ -23,6 +23,8 @@ jobs:
           bun-version: "1.4.5"
       - run: bun install --frozen-lockfile
       - run: bun run check
+      - name: Run the offline demo without services or credentials
+        run: bun run demo
       - run: bun run eval:agent
       - name: Start PostgreSQL and Redis
         run: docker compose up -d --wait

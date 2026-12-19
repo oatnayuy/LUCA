@@ -1,4 +1,4 @@
-// Frozen de63fb2 fixtures, including the original input validators. Keep changes in v2.
+// Frozen 05a747f fixtures, including the original input validators. Keep changes in v2.
 // The recorded documents and original question banks are shared and pinned by tests.
 import type { Scenario, InputCheck } from "../conversation-eval/cases";
 import { questions } from "../memory-eval/holdout";

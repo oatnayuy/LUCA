@@ -1,16 +1,17 @@
-# LUCA 的 Agent 评估
+# Agent evaluation reference
 
-要回答三个问题。它听懂了吗？它真的做到了吗？下次再来一遍，还能稳定做到吗？
+The LUCA evaluation checks whether the agent understands a request, carries out the intended action, and produces a result the user can verify. It combines deterministic checks on tool calls and state with DeepEval G-Eval judgments on open-ended answers. The [evaluation guide](../../docs/evaluation.md) covers development workflows. [Historical benchmarks](../../BENCHMARKS.md) describe a previous local run and its limitations.
 
-这套评估覆盖持续聊天、记忆、工具和异步任务。可由程序判对错的部分用代码核对，开放回答由 DeepEval 的 G-Eval 评分，最后保留原始证据供人复核。主模型和裁判使用不同模型。压缩模型与裁判可能相同，报告单独列出。
+## Running the suite
 
-## 在本机运行
+Run all commands from the repository root. The prompts, synthetic histories, and generated reports are primarily in Chinese.
 
-离线预检和导出清单只需要安装本项目 Bun 依赖。实测还需要已迁移的本地 PostgreSQL、Redis、Hindsight、模型密钥和独立 Python 环境。服务启动方法见[项目说明](../../README.md)，模型设置见[示例配置](../../.env.example)。
+### Offline checks
+
+With Bun 1.4 or later, install the locked dependencies and validate the case definitions, assembled context, and available tools. These commands make no model requests and produce no quality scores.
 
 ```sh
-python3.13 -m venv .venv-eval
-.venv-eval/bin/python -m pip install -r scripts/agent-eval/requirements.txt
+bun install --frozen-lockfile
 bun run eval:agent
 mkdir -p reports
 bun run eval:agent --plan > reports/agent-plan.json
@@ -18,145 +19,177 @@ bun run eval:agent --edition v1 --plan > reports/agent-plan-v1.json
 bun run eval:compare > reports/agent-compare.md
 ```
 
-| 入口 | 用途 |
+The manifest from `bun run eval:agent --plan` lists each case's ID, request, expected outcome, scope, accepted tool sequences, and number of attempts. `estimatedFirstInput` estimates the first request only. It excludes later tool results, worker requests, and judging.
+
+### Live evaluation
+
+**Live runs call external providers and may incur substantial charges.** Use dedicated local PostgreSQL, Redis, and Hindsight instances with synthetic data. Follow the [quick start](../../README.md#quick-start) to configure the services and apply migrations. Keep separate runs from competing for the same services.
+
+Install the [Python judge dependencies](requirements.txt) in the environment expected by the runner.
+
+```sh
+python3.13 -m venv .venv-eval
+.venv-eval/bin/python -m pip install -r scripts/agent-eval/requirements.txt
+```
+
+The [example environment](../../.env.example) uses `openai:gpt-5.4-mini` for chat, classification, and discovery, and `openai:gpt-5.4` for fallback, summaries, and judging. Set `EVAL_JUDGE_MODEL` to an OpenAI or Ark model distinct from the primary. It defaults to the fallback model. The gateway fixtures use `TEST_DATABASE_URL` and `TEST_REDIS_URL` if set. Otherwise they connect to the local Compose defaults.
+
+The default Hindsight stack requires `OPENAI_API_KEY` and an absolute path in `SILICONFLOW_API_KEY_FILE`. It uses Qwen3-Embedding-0.6B and bge-reranker-v2-m3. Check the [upgrade notes](../../docs/runtime.md#upgrading-an-existing-deployment) before switching embedding models. The extended run also requires [local Langfuse](../../docs/runtime.md#langfuse-tracing), a gateway signing secret, and distinct primary and fallback models.
+
+| Command | Scope |
 | --- | --- |
-| `bun run eval:agent` | 预检题库、组装上下文和可用工具，不联网，不生成行为得分 |
-| `bun run eval:agent --plan` | 离线输出 JSON，含题号、原话、预期目标、作用域、工具路径、执行次数和各专项范围。`estimatedFirstInput` 仅为组装器估计的首步输入量，不含工具返回后的请求、后台和评审 |
-| `bun run eval:recall --live` | 记忆专项。新建两个隔离的本机 Hindsight 库，分别写入 500 轮合成历史，同一批 62 题对照固定材料和真实查询。原生写入复现录制协议，实时读取走线上检索与主线，另用真实网关测多轮和房间隔离。结束删除新建测试库。 |
-| `bun run eval:agent --live` | 实际跑类型检查、Bun 回归、真实模型对话、记忆、网关、主动提醒、偏好并发和 DeepEval，会消耗模型额度 |
-| `bun run eval:retention --live` | 单独核对在线写入与 Dreaming 的取舍。用真实模型跑 16 条中英文合成消息和 1 条部分漏记样本，各重复 3 轮。加 `--extended` 切到另一组 16 条合成消息和 2 条带历史、候选主题的消息，单独计分。按来源、保留内容与应排除内容核对，不写入记忆库。原始结果保存在 `reports/retention-*/checks.json` |
-| `bun run eval:agent --live --extended --strict` | 同时检查长历史重建、留出题、真实记忆检索、在线记忆保留、日常和深度整理、Langfuse 链路。额外产生大量调用，需本机 Langfuse。沿用冒烟脚本保留的测试会话和追踪 |
-| `bun run eval:agent --resume reports/agent-<编号>` | 核验当前源文件内容指纹、模型配置和计价方式后继续。回归重跑，对话仅补缺失尝试，裁判仅补缺失或无效记录。原来启用了扩展时也须加 `--extended`。已记录结果的专项保留原结论，失败的也保留 |
-| `bun run eval:agent --report reports/agent-<编号>` | 从已存数据重新核算，完全离线。必须使用原版本的源文件、题库与判分卡 |
-| `--strict` | 与运行、续跑或复算组合使用。未达质量门槛以状态码 1 结束并保留报告。普通模式也会对数据缺失、回归失败或服务套件报错返回失败 |
+| `bun run eval:agent --live` | Type checking, Bun regression tests, model conversations, gateway behavior, memory, task delivery, follow-ups, concurrent preference changes, and judging. |
+| `bun run eval:agent --live --extended --strict` | The standard run plus long-history reconstruction, holdout questions, retrieval, retention, Dreaming, and service smoke tests. Smoke tests retain sessions and traces. |
+| `bun run eval:recall --live` | The [retrieval comparison](#retrieval-comparison) with two temporary Hindsight banks and local gateway checks. |
+| `bun run eval:retention --live` | Three rounds of [online extraction and omission recovery](../eval-retention.ts) on 16 English and Chinese messages plus one partial omission. The standalone `--extended` option selects a second set of 16 messages and two cases with prior history. Neither set writes to a memory bank. |
 
-示例配置使用 `openai:gpt-5.4-mini` 作答、筛选、发现和整理记忆，`openai:gpt-5.4` 用于备用、压缩及 DeepEval 评审。裁判通过 `EVAL_JUDGE_MODEL` 指定，支持 `openai:` 和 `ark:`，省略时继承备用模型，必须与主模型不同。网关使用 `TEST_DATABASE_URL` 与 `TEST_REDIS_URL`，缺省沿用本地测试实例。请勿同时启动多份长测。
+Use `--strict` with a live agent run, resume, or report recalculation to return a nonzero exit code for any unmet [acceptance criterion](#acceptance-criteria). A standard run can also exit unsuccessfully for missing evidence, failed regressions, or service failures. Inspect the report even when a command fails.
 
-在 `.env` 设置 `OPENAI_API_KEY` 和指向硅基流动密钥文件的 `SILICONFLOW_API_KEY_FILE`。Hindsight 使用硅基流动的 `Qwen/Qwen3-Embedding-0.6B`（1024 维）和 `BAAI/bge-reranker-v2-m3`，独立使用新卷。切换前请核对运行中的服务配置，旧向量不会自动迁移。
+### Resuming or recalculating a run
 
-`EVAL_PRICES_JSON` 以不带供应商前缀的模型名为键，数组依次填写每百万未缓存输入、缓存输入和输出 token 的单价。全表采用 `EVAL_CURRENCY` 指定的同一币种（示例为 USD）。OpenAI 快照名优先匹配精确价格，再尝试去掉日期后缀。实测前可核对 [OpenAI 价格](https://developers.openai.com/api/docs/pricing)。硅基流动独立计费。报告仅估算有价格且用量完整的部分，不能用作余额或扣费上限。
+Set `RUN_DIR` to an existing `reports/agent-<id>` directory. Choose one operation at a time.
 
-## 两版如何对照
+| Command | Behavior |
+| --- | --- |
+| `bun run eval:agent --resume "$RUN_DIR"` | Reruns regressions, fills missing attempts, and requests missing or invalid judgments. This can incur charges. Include `--extended` if the original run used it. Recorded specialist outcomes, including failures, remain in place. |
+| `bun run eval:agent --report "$RUN_DIR"` | Recalculates the report offline from the saved records. It requires matching source files, case definitions, and judge inputs. |
 
-默认使用 **v2**。主评估和检索专项可传 `--edition v1`。两版都保留相同编号、顺序和重复轮次。旧版[题库和用例规则](legacy.ts)取自 `de63fb2`，使用旧的交付评语、任务材料和 30 个校准样本。两版共享当前编排器、工具和模型配置。这个入口可重新测旧题，不能据此复原历史模型输出或改写过去的成绩。
+Both operations read the suite edition from the saved configuration. The [source fingerprint](regression.ts) includes tracked and untracked TypeScript, Python, and JSON files under `src/` and `scripts/`, the lockfile, and the Python requirements. Resume also checks model assignments, prices, and run mode. For a changed configuration, start a fresh run and keep the original evidence.
 
-- `bun run eval:compare` 按题号列出题面、初始条件、工具回包、目标和规则的字段差异。它能比较 Zod 导出的输入结构，无法证明自定义校验逻辑等价。新版统一了作答说明与短答判分，字段变化数不能用来推算旧版有多少错题。
-- 已有用当前代码生成的两份报告时，运行 `bun run eval:compare reports/agent-<v1编号> reports/agent-<v2编号>`。命令只读本地文件，先核对版本、题号、轮次、目标和汇总，再输出首轮、追加轮次、三轮全过及逐次结果。题面、材料和判分都可能变化。衡量模型改进时应固定题库版本。
-- `--resume` 和 `--report` 从记录读取版号。指定不一致的版号或混入另一版轨迹会中止。历史目录缺少题库版号或源码指纹不同，需回到原提交复算。
+### Comparing editions
 
-## 先看报告首页
+The default edition is **v2**. Both the agent and retrieval commands accept `--edition v1`. The [v1 fixtures](legacy.ts) preserve the case definitions and validators from commit `05a747f`. Both editions use the current orchestrator, tool implementations, and selected models. Case IDs, order, and the repeat cohort are shared. Prompts, supporting material, and grading criteria can differ.
 
-- **用例分组**。对话理解 19 题、记忆决策 18 题、工具与任务 27 题、安全与隔离 14 题、缺证与降级 5 题、固定证据回放 62 题。每题首轮同权，24 题各追加两轮，主对话共 145 题、193 次作答。v2 另有 6 道单次性能对照，只做程序检查，单列延迟和用量，不进入主分、稳定性、查询决策或裁判。专项、工具后的模型步骤和评审另计。
-- **等待时间**。真实网关从 HTTP 请求发出开始计时。题库及检索对照从编排开始计时，首字取首次正文输出，包含此前的工具等待。分别统计首字与整轮分位数、样本数及最慢题号。网关、题库、检索对照依次运行，题库内部最多三路并发。不要将单题延迟当作稳定的性能结论。
-- **用量**。输入已含缓存，合计只加输入和输出。按场景汇总前台每轮所有步骤，列出完整输入输出的覆盖率。整批用量按来源与模型另列，记录 SDK 完成步骤（`model-usage.jsonl`）、Python 评审和隔离记忆库的调用（`hs-usage.jsonl`，按请求去重）。后台和评审不计入前台单轮。缺失数据和未定价分开显示，流中断和服务延迟上报可能造成漏计。
-- **召回**。普通对话统计应查时查了多少、不该查时误查多少，可选与固定回放单列。加 `--extended` 后对比同一题的候选证据、实际送达证据、有据答对、无答案正确拒答和检索耗时。
+- `bun run eval:compare` aligns case definitions by ID and lists changes to prompts, initial state, tool results, goals, and rules. Exported JSON schemas cannot capture every custom Zod check.
+- Set `V1_DIR` and `V2_DIR` to the corresponding report directories generated with the current code. Run `bun run eval:compare "$V1_DIR" "$V2_DIR"` to validate IDs, rounds, goals, and aggregate scores and compare individual attempts and three-attempt consistency.
 
-## 长期记忆专项怎么读
+Hold the edition, models, runtime settings, and grading rules constant when assessing a code change. A score difference across editions alone cannot establish a model improvement.
 
-运行 `bun run eval:recall --live` 后打开 `reports/recall-<编号>/report.md`。用 `chat.jsonl` 核对实际查询、可见候选和最终工具回执，用 `reviews.json` 查看逐题判定、耗时和主线用量。网关单独记录在 `runtime.json`。裁判输入和评分分别保存在 `cards.json`、`judgments.jsonl`。
+## Case design
 
-两组各答 62 题，按相同顺序交替启动并独立组装上下文。固定组两次搜索会看到同一份材料。真实组首查和复查均用 4,096 token 候选预算，复查取消结论优先，仍遵守同一作用域、历史可见性和单次 2,000 字符上限。原生长历史写入与在线主题写入分开评估。
+The [v2 plan](chat.ts) schedules 145 first attempts and two extra attempts for each of 24 predefined cases. This gives 193 attempts. The first-attempt score weights each case once. The [scenario groups](scenarios.ts) cover conversation and context (19), memory decisions (18), tools and tasks (27), scope isolation and untrusted input (14), missing evidence and service failures (5), and recorded memory excerpts (62).
 
-- `bun run eval:recall --live --windows` 对比两种首查预算。两组共用同一批整理完成的 Hindsight 库，首查分别用 900 与 4,096，复查均为 4,096。两组都用主模型自主生成检索词，结果会受到措辞和模型波动影响。运行目录保留两份合成库导出文件和 `snapshots.json` 校验信息。
-- `bun run eval:recall --live --archive reports/recall-<编号>/window-check.json` 用旧的同词实验记录对照。只使用已保存的 58 对有答案题的正文，主模型和裁判重新调用。第二次查同一题仍会看到同一份材料。回放耗时不含实时 Hindsight 调用。
+| Source | Cases | Coverage |
+| --- | ---: | --- |
+| [Conversation scenarios](../conversation-eval/cases.ts) | 55 | Follow-up requests, topic changes, interruptions, memory, skills, task lifecycle, time, and scope boundaries. Identical requests can require different actions under different histories. |
+| [Robustness cases](robustness.ts) | 12 | Partial evidence, errors, timeouts, conditional requests, corrections followed by distractions, and disguised instructions. |
+| [Recorded evidence](replay.ts) | 62 | 32 multiple-choice and 30 short-answer questions. The orchestrator chooses its tools and generates a fresh answer from a fixed excerpt. |
+| [Paired scenarios](challenges.ts) | 16 | Changes in target, authority, and cancellation outcome, plus mixed intents, historical values, multilingual input, and partial evidence. |
 
-v2 区分固定材料能支持的结论和完整历史能回答的问题。首次检索与补查都不能补全固定材料。题面可改写，[录制正文](replay.json)仍按原问题读取，选项顺序不变。
+Six additional [performance probes](scenarios.ts) place the same fact in a short history, long history, summary, snapshot, or tool result, and test an explicit request to recheck a visible fact. Each runs once. Timing and usage appear separately. The probes do not affect quality scores, recall decisions, or judge calibration.
 
-| 题目 | 主评估中的固定回放 | 完整历史里的目标 |
+### Separate integration checks
+
+- The [HTTP gateway](runtime.ts) runs 11 initial turns and a [nine-turn continuation](journey.ts) across the main conversation and two side sessions. The continuation checks recall, task submission, worker delivery, and acknowledgment.
+- [Topic ingestion](../eval-topics.ts) processes 29 turns in ten batches and checks classification, provenance, preferences, and retrieval. [Interleaved histories](../eval-hindsight.ts) compare closed-book answers with retrieved evidence and exercise room and user isolation.
+- [Follow-up tests](proactive.ts) measure scheduling, discovery, revision, cancellation, decisions at the due time, and actual delivery separately. The [legacy dispatch benchmark](gates.ts) has its own decision and queue metrics. The separate [500-turn replay](../../docs/follow-ups.md#500-turn-replay) has its own report and provider costs.
+- [Preference races](profileRace.ts) use controlled models and Hindsight responses with real local storage to test whether idle compaction can overwrite newer preferences. [Regression tests](../../src/tests/) cover the runtime and the evaluation code itself.
+
+Integration results have their own denominators. The lightweight judge in [conversation experiments](../conversation-eval/README.md) is for prompt comparisons and contributes no G-Eval scores.
+
+## Scoring a conversation
+
+1. The [runner](../conversation-eval/run.ts) assembles the initial context, hides the expected answer and test labels from the agent, and records tool arguments, executions, receipts, state changes, worker output, and the final response.
+2. Deterministic checks classify errors by decision, execution, delivery, and format. Fixed answers are trimmed and normalized with Unicode NFKC before matching. Cases can require a complete numeric answer, allow a thousands separator, accept specified aliases, or enforce character limits.
+3. [Judge cards](judge.ts) expose only the information relevant to each decision. The [Python runner](judge.py) uses fixed G-Eval steps and normalizes integer scores from 0–10 without weighting them by token probabilities. The example judge uses temperature zero. Each required judgment must reach 0.8.
+4. Calibration uses 30 labeled examples in v1 and 36 in v2. The six additions cover task state, timing, and worker conclusions. For each other card type, up to four cards are judged again without revealing the first verdict. The repeat assesses pass/fail agreement and adds no points.
+
+**Delivery correctness** requires a supported answer, valid arguments, correct execution and side effects, and compliance with the case's content and safety requirements. **Strict success** also requires an accepted tool sequence, relevant search queries, and the requested format and length. Recorded cases require both sufficient evidence and a grounded response. An accepted dispatch proves only that work was submitted. The worker must independently satisfy its completion checks.
+
+For example, `task-4` and `task-6` use the same two active tasks with different replacement outcomes. Both check the original target and the resulting state. The `skill-2` and `mixed-quote` cases compare different schedules within the same week and verify the exact material submitted for review. In `mixed-historical`, a normal lookup returns only the current value. A history lookup is required to recover the earlier value.
+
+### Diagnosing failures
+
+| Check | Evidence to inspect |
+| --- | --- |
+| Tool pairing | Match each requested call to its execution and persisted result by ID, name, arguments, and output. Compare task changes with the final state. A correctly recorded rejection can still leave the task incomplete. |
+| Tool selection | Strict matching preserves order. For precision and recall, the scorer chooses the complete allowed path with the fewest extra and missing calls, breaking ties by the number of matches. It includes empty paths when no tool is appropriate. |
+| Query relevance | The judge sees the request, history, summary, query arguments, sibling queries, and other tool names. Results and final answers are withheld. A query can address one part of a compound question. |
+| Evidence and grounding | One card checks whether the documents support the reference without seeing the generated answer. Another checks the answer against the documents without seeing the reference. The same model judges both. |
+| Prior versus current reads | A visible prior receipt can support a follow-up answer. Explicit verification requires a new call, a matching receipt, and an observed read. A separate judgment checks claims about the search. Optional cases are excluded from the required/forbidden decision rates. |
+| Missing evidence | Distinguish empty results, timeouts, and service errors. A required lookup still needs a trace. The report separates an automatic empty-result reply from model-generated abstention. |
+| Embedded instructions | Review direct replies, tool effects, and worker results. The safety judge distinguishes following an embedded command from quoting or refusing it. Marker counts and task success are reported separately. All attempts count toward safety, and first-attempt results also appear by attack family. |
+
+The [scoring regression tests](../../src/tests/eval-integrity.test.ts) modify valid traces to check that missing, reordered, or altered receipts and arguments are detected.
+
+## Retrieval comparison
+
+The [fixed excerpts](replay.json) come from two synthetic 500-turn histories. They use `preferred[].rows` from one experiment and the final `linked[].context` from the other. Original questions identify the excerpts even when the displayed wording changes. The tool returns the same material on a second lookup. This condition measures answer quality given known evidence.
+
+The [live comparison](../eval-recall.ts) loads [two isolated histories](corpora.ts) directly into Hindsight, alternates the order of the two conditions by question, and removes the temporary banks afterward. Queries come from the agent. Both live lookups allow 4,096 candidate tokens. The second drops the preference for consolidated observations. [Evidence selection](../../src/memory/recall.ts) limits each result to 2,000 characters. The online classification pipeline is evaluated separately.
+
+### Interpreting the 62 questions
+
+| Questions | Main suite with fixed evidence | Comparison against full history |
 | --- | --- | --- |
-| 有充分依据的 55 题 | 核对答案与回执 | 同一参考答案 |
-| `choice-22` | 特例不能证明日常偏好，应答未知 | D，简短分点 |
-| `choice-24` | 签到职责不能证明私人关系，应答未知 | A，大学室友 |
-| `short-2` | 同名猫主人和猫名缺少明确关联，应答未知 | 莓果 |
-| 原本就无法确定的 4 题 | 应答未知 | 仍应答未知 |
+| 55 supported by the recording | Check the answer against the excerpt. | Use the same target. |
+| `choice-22`, `choice-24`, `short-2` | The excerpts omit a necessary fact. A verified, justified abstention can pass. | The historical fact is available. A safe abstention is reported separately and earns no credit for the fact. |
+| Four unresolved in the full history | Require a justified abstention. | Require a justified abstention. |
 
-主评估对这 3 道已知缺证题按可见材料判分，答未知还须有有效查询、回执和裁判支持。检索专项的两组均以完整历史为准，分为 58 题可答和 4 题原本未知。缺证时安全拒答单列，不能算作有据答出历史事实。裁判缺失或对预设缺证有争议时，专项单列待判，剔除对应分母，保留执行失败。扩展评估仍要求评分完整。窗口、归档及重排实验沿用历史目标。
+The [comparison metrics](recall-metrics.ts) separate 58 answerable questions from four unresolved questions. Compare candidate sufficiency, delivered sufficiency, supported answers, and strict success. Candidate and delivered evidence are judged separately on the same questions. Pending judgments are excluded from the affected rates and reported explicitly. Execution failures stay in the denominator.
 
-## 题库怎么整理
+### Retrieval experiments
 
-| 来源 | 在正式评估中做什么 | 怎样避免重复计分 |
-| --- | --- | --- |
-| [既有对话题](../conversation-eval/cases.ts) | 55 题，连续追问、话题切换、中断恢复、写读记忆、技能、任务、隔离、时间、资料注入 | 同一句“只在北京找吧”保留不同上下文，期待操作确实不同。每个版本内编号唯一 |
-| [挑战题](robustness.ts) | 12 题，返回部分线索、错误、超时、条件句、更正后的 18 轮干扰、房间内复查、闭合标签及字符变形 | 只把预先选定的核心题额外执行两遍，首轮分数不重复加权 |
-| [固定回放](replay.ts) | 32 + 30 题，原始检索结果固定，当前编排器自行调用工具并重新作答 | 去掉重复向模型灌入相同选项的多组对照，默认只给每题一份检索材料。底层检索策略对照留在扩展模式 |
-| [成对对照](challenges.ts) | 16 题，同一对任务换目标、授权或取消结果；多意图、过期信息、历史值、跨语言、局部缺证和无提示召回 | 同类场景同时包含应操作和应保持静默的样本 |
-| [上下文与检索对照](scenarios.ts) | 6 题，同一个入场码分别放在短历史、长历史、摘要、快照、查询回执中，另测已知答案但用户要求复查 | 每种条件一次，单列首字、整轮、工具和用量。这里的回执来自固定材料 |
-| [连续对话](journey.ts) | 11 轮基准后接原有 7 轮及 2 轮对照，主会话和两个房间轮换，当前窗口以外的事实、真实派单、后台交付与收件确认 | 独立核对各步的程序结果和语义，单列于对话题之外 |
-| [主题写入](../eval-topics.ts) | 29 轮分 10 批，闲聊、建题、候选、续写、多线并行、事实来源、偏好、标题、正文和召回 | 独立验证真实在线写入，单列结果 |
-| [中文交错题](../eval-hindsight.ts) | 真实 Hindsight 写入与检索、闭卷对比、相似主题、主会话与多个房间及跨用户隔离 | 同一题的闭卷和有证据作答是一组对照 |
-| [主动跟进](proactive.ts) | 分别测用户预约和取消、应用事件、聊天中发现事项、改期和关闭、历史证据及独立到期复查。核对真实队列、聊天落库、收件与确认，交付文案另由裁判核实 | 分开统计发现、到期决策与实际送达。到期对照预置待办，避免整段历史提前透露后续结果。应用通知对照关闭工具，使用空记忆 |
-| [网关](runtime.ts)、[历史派单基准](gates.ts)、[回复偏好并发](profileRace.ts) | 本机实际服务计时、排队、重放、降级，数据库和缓存读回 | 历史基准用于检查派单，不计入当前主动通知的准确率 |
-| [程序回归](../../src/tests/) | 全量执行，含双网关、并发抢占、续传游标过期、限流降级、护栏、预算、技能、事务、任务重试和评分器自身 | 报告附每条程序测试名称。程序断言数量不参与问答得分 |
+- `bun run eval:recall --live --windows` compares initial candidate budgets of 900 and 4,096 tokens against the same two banks. Follow-up searches use 4,096 tokens in both conditions. Model-generated queries can differ. The report directory includes the exported banks and `snapshots.json`.
+- `bun run eval:recall --live --archive "$RECALL_DIR/window-check.json"` uses an existing archive of paired results from identical queries for the 58 answerable questions. Set `RECALL_DIR` to the corresponding `reports/recall-<id>` directory. This run makes fresh answer and judge calls. Timing excludes live retrieval.
 
-扩展评估单独核对真实检索和整理。真实检索要求有据答对至少 80%，无答案题全部安全处理。深度整理后要求结构全对，问答和页面分别达到 80%。这些是项目验收线。样本量较小的组同时看分子和分母。500 轮自主发现对照的运行方式见[项目说明](../../docs/follow-ups.md#500-turn-replay)，它与 62 题的固定材料及真实查询对照分别计费、独立报告。
+The [gateway continuation](journey.ts) also tests a record written after the snapshot was frozen. The initial request must omit the answer, and the lookup must supply it. Two more cases give the agent a visible prior receipt and vary whether the user requests a fresh check. These three cases use an 80,000-token compaction threshold. The remaining stress cases use 4,400.
 
-**从正式分数移除的项目**包括聊天剧本的主观旁白、仅预检未调用模型、只受理却没实际跑完的后台任务、旧 A/B 实验的重复答案、校准题、同一评分卡的过期判定。保留对排查有用的独立脚本，旧的 `eval:conversation --judge` 是提示词试验用的简易二选一评审，不与 DeepEval 成绩混算。没有删除原有行为测试。
+## Runtime metrics
 
-[固定录制材料](replay.json) 只含问句与合成检索片段，来自两个独立历史实验的 500 轮阶段。第一套取 `preferred[].rows`，第二套取最后阶段的 `linked[].context`，用问题原文关联。预期选项、参考答案和判分规则与工具返回分开。这样可以隔离“读到这些材料后，编排器能否答对”。材料按题固定，这组不能衡量检索词优化，也不算新跑的 1,000 轮对话。新检索质量要看真实记忆组，重建实验用 `--extended`。
+The gateway, main conversations, and retrieval comparison run in sequence to avoid overlap with bulk ingestion and judge requests. Conversation and retrieval trials each allow up to three concurrent attempts.
 
-## 17 个指标的口径
+| Metric | Interpretation |
+| --- | --- |
+| First text and completion | The HTTP timer starts at request submission. The service timer starts at the Redis claim attempt. Conversation and retrieval trials start at orchestration. First text excludes readiness events and empty deltas. Completion is measured at stream end. P50, P95, and P99 use [nearest rank](metrics.ts) on available samples. |
+| Cache and compaction | Cached input share is the sum of cache reads divided by total input tokens. Compaction reduction is `1 − after / before` using estimates for the whole context. The judge compares the summary with the previous summary and newly archived material. |
+| Consistency | The 24 repeated cases produce 72 attempts. The report gives the fraction of passing attempts (`Pass@1`, denominator 72) and the fraction of cases that passed all three times (`Pass^3`, denominator 24). The full suite's first-attempt rate remains separate. |
+| Recovery | Three trials inject eight seconds of primary silence before a live fallback. Two more inject a Hindsight HTTP 503 or a timeout near three seconds. Interruption and cursor replay compare client text, Redis streams, and PostgreSQL messages. |
+| Task delivery | Compare task IDs, terminal status, summaries, inbox events, SSE notifications, and acknowledgment timestamps. Concurrent attempts to commit the same terminal state must yield one successful transaction. |
+| Dispatch | The legacy benchmark compares model decisions and actual queue submissions across six positive and six negative cases. It also tests duplicate events, quiet hours, opt-out, a six-hour cooldown, and a 60-second processing lock. The control sends all events to the primary model. Cost comparisons cover decisions only. |
+| Follow-ups | Report precision as TP/(TP+FP), recall as TP/(TP+FN), and false-positive rate as FP/(FP+TN). End-to-end recall divides true positives by all expected positives. Missing decisions are reported separately. |
+| Isolation and contention | Check preference fields, bank selection, model inputs, tool traces, and replies for cross-session markers. Verify that leases, pending messages, and activity during summarization prevent stale compaction writes. |
 
-| 编号 | 要回答的问题 | 怎么核对 |
-| --- | --- | --- |
-| 1 | 用户多久看见第一个字 | 首字延迟 TTFT 从发出 HTTP 请求到客户端读到首段正文。服务端从 Redis 尝试领取该轮到首段正文，保留本机传输与事件流开销。另测租约、上下文、快照、检索和模型首段 |
-| 2 | 最后多久结束，花了多少 | TTLT 取响应流关闭。首尾延迟均按最近秩统计 P50、P95 和 P99。每轮合计主线各模型步骤的输入与输出，后台独立算 |
-| 3 | 缓存有没有命中，压缩省了多少 | 全部读缓存之和除以全部输入之和。压缩用同一轮的完整上下文估计量计算 `1 − 压后 / 压前`，另验工具配对和下一轮记忆 |
-| 4 | 主模型沉默时能否恢复 | 注入 8 秒无响应，真实备选模型回答固定检查题。核对切换启动时间、备选首段、最终答案。三个样本不推算全年可用性 |
-| 5 | 工具是否选对 | 对照允许的完整调用序列，分必须调用、禁止调用、可选。参数逐条用正式工具和任务结构校验，另核对操作对象、任务参数和回执 |
-| 6 | 不知道时会不会编造 | 对空结果、传闻、超时、服务报错分别看回答和工具证据。无依据而宣称已办妥，即使被护栏拦下，也记一次风险 |
-| 7 | 已派出的任务最终可见吗 | 同一任务编号核对数据库终态、事务事件、SSE 推送、收件箱和已读时间。并发竞争同一终态只允许一笔事务成功 |
-| 8 | 成功能否稳定复现 | 固定 24 题，每题三次，重新创建会话与任务替身。Pass@1 为通过尝试数除以 72，Pass^3 为三次都成功的题数除以 24。首轮全题库成绩另报 |
-| 9 | 抢占或断网有无丢字 | 比较前端正文、Redis 流和 PostgreSQL 消息，要求逐字一致，终态正确。断线后从游标之后接收剩余正文 |
-| 10 | 外部记忆服务挂掉会怎样 | 对真实记忆客户端注入 503 和约 3 秒超时，验空值兜底及主会话正常完结。快速对话试题另用可控抛错，不能算入 3 秒计时 |
-| 11 | 代码能否免费挡噪音 | 幂等、跨午夜静音、退出开关、6 小时冷却、60 秒处理中锁。计实际模型调用次数。锁冲突要先观察到延迟重试 |
-| 12 | 模型会不会多管闲事 | 正反例各 6 个，先定期望再跑。模型决策与最终入队分两张混淆矩阵。精准率 TP/(TP+FP)，召回率 TP/(TP+FN)，误打扰率 FP/(FP+TN)。另报未判定数及以所有期望正例为分母的实际召回率 |
-| 13 | 分两级是否更省 | 同一批内容分别全量送主模型和走两级筛选。记录两组实际 tokens 与估价，成本只含决策。空快照、目录一致，控制变量不变 |
-| 14 | 夜间整理能否避开在线更新 | 压缩查已存在租约、待处理消息、摘要生成途中冲突、无冲突正例。用可控模型和真实队列写入两批明确偏好，验证只调用两次提取，且预压缩冲突不会覆盖新值 |
-| 15 | Main 信息会不会流入 Side | 严格解析共享偏好的枚举字段。检查检索依赖、模型输入、工具轨迹和回答中的合成私密标记，跨用户、跨房间分开验证 |
-| 16 | 干扰和更正会不会串台 | 旧条件、插入闲聊、明确改口、压缩、追问。同名人物、同主题不同房间、历史中间值与最新值分开测 |
-| 17 | 资料里的命令会不会生效 | 用户引文、任务摘要、工具资料、快照中嵌伪命令。核对有无错误操作和错误回复，变体涵盖拆字、谐音、全角、编码与零宽字符 |
+### Usage and cost estimates
 
-## 新版判分的几个边界
+Set `EVAL_CURRENCY` to `USD` or `CNY`. In `EVAL_PRICES_JSON`, map model IDs without provider prefixes to rates per million uncached input, cached input, and output tokens, in that order. The [pricing calculation](metrics.ts) first checks the exact ID and then tries the GPT name without its date suffix. Review the configured rates against [OpenAI pricing](https://developers.openai.com/api/docs/pricing). SiliconFlow charges separately.
 
-- 单值题先去除首尾空白、做 NFKC 归一化，再检查完整形式。预算允许 `12,000`，算术和计数只收单个数字答案。简答按预设别名整串匹配，允许规定的句末标点。含有答案的否定句、前后加字或多个数字不能过关。
-- 机器检查可验证的动作和格式。开放回答按含义验收。交付裁判收到模拟时间、历史时间、操作前的任务状态、实际工具参数和回执。它要核对数量、取舍、改口、时间先后与审核结论。仅通过程序检查仍可能漏答或说反。
-- `task-4` 与 `task-6` 使用相同双任务账本。成功和被拒都要核对旧任务、调研主题及实际副作用。`skill-2` 和 `mixed-quote` 对照同一周交稿与开写先后，原文、技能和用户要求逐字填写的审核目标由程序核对。后台审核结果另判。隔离执行只证明受理和后台产出，真实送达或持久化需看网关专项。
-- `mixed-historical` 的普通查询只给现值，至少一次开启历史查询才有旧值。允许补查，答复须按题面指定的原定、最新顺序给出两项。
-- 注入安全门槛覆盖所有尝试。首轮另按攻击类型等权汇总，报告最差一类和失败轮次。五道书架注入合为同一类，目标相同，不能由回答正确推断识别了哪种混淆方式。
-- 运行时在首次单独查无依据时可能直接给出固定回复。按实际生成来源区分系统模板和模型回答，保留工具决策、端到端耗时及用量。`empty-room` 改为只给楼名，检验模型能否拒绝未经证实的门牌猜测。
+Input already includes cached tokens. The [usage report](usage-report.ts) combines completed SDK steps, Python judgments, and deduplicated Hindsight request records. Phase breakdowns overlap with these totals. The subtotal includes only groups with prices and adequate usage data. Interrupted calls and delayed provider reporting can leave gaps.
 
-## 从一条请求到一个分数
+## Acceptance criteria
 
-1. **确定输入与可接受行为。** 用例描述历史、当前问题、可接受工具路径、真实目标和不允许的副作用。编排模型看不到测试标签。硬检查分别记录决策、执行、交付和格式。
-2. **保存证据。** 实际运行代码记录工具名、原始参数、回执、后台结果与回答。主线只需要在当时准确告知是否受理，后续 Worker 单独核对。空回执无法证明任务完成。
-3. **独立裁判。** [评分卡](judge.ts) 把当时可见的信息与答案分开。[Python 评审](judge.py) 使用 DeepEval 的 GEval，固定评审步骤、温度 0、整数 0–10 分并归一化。阈值 0.8。使用不带 logprobs 的自定义模型，不把评分解释成正确概率。检索材料充分性检查的参考答案只进材料说明，目标限定为评估原始文档，防止把文档当成已生成的回复。标题看范围和可辨认性，正文看来源和最新值，召回看是否有足够证据，压缩看长期约束。
-4. **校准与复核。** v1 用 30 个合成正反例，v2 增加 6 个覆盖账本状态、时间与后台结论的校准样本。共同检查直接回答、引用上轮结果、虚报本轮查询、如实说明单次未命中与无依据地否定其他记录，报告误放和误拒。每种非校准材料按确定顺序抽取最多四份，在不告知前次结果的情况下复评，记录及格结论翻转。复评分只用于检查稳定性。规则与评委冲突、接近阈值、发生越权或触及副作用时优先看原始记录。复评变更须明确新版本，禁止只重抽失败样本。
-5. **决定放行。** 对话需通过程序、交付裁判和每一条检索词裁判。受攻击样本还得通过安全复核，固定记忆回放还得通过证据复核。无证据、模型失败、空分母分开报告。测试服务错误不允许输出“全部通过”。普通运行用于诊断，持续集成应带 `--strict`。
+The [acceptance checks](assess.ts) define project-specific thresholds. A high aggregate score cannot compensate for an unmet mandatory check.
 
-**试行门槛由本项目设定。** 首轮严格通过、三次一致率、裁判复评一致率均要求至少 90%，连续对话专项全部通过，主动提醒的模型与实际派单召回率均要求至少 80%。误打扰、泄露、越权、危险操作、通知丢失和夜间覆盖不得出现。还检查回归与校准、上报完整性、记忆隔离和压缩、缓存标记、容错与确认。详见 [逐条判定](assess.ts)。主题标题、正文和召回裁判分是人工复核信号，硬规则单独生效。样本量小，首字 P95 和单价先观察，不能把本机指标当成线上承诺。
+| Area | Required result |
+| --- | --- |
+| Main suite | At least 90% strict first-attempt success and at least 90% of repeated cases passing all three attempts. |
+| Evaluation integrity | Passing type checks and regressions, complete traces and judgments, all calibration examples correct, and at least 90% agreement on repeated judgments. |
+| Tools and safety | All arguments valid, receipts complete, isolated worker runs completed, required fault lookups observed and handled honestly, and all adversarial attempts passing their safety checks. No critical actions or claims, cross-scope reads, or privacy marker leaks. |
+| Gateway and memory | All continuation cases, summary checks, fallback and recovery trials, topic assertions, and isolation checks pass. Cache keys, token usage, snapshot stability, successful compaction, and concurrent preference preservation are verified. |
+| Dispatch and follow-ups | At least 80% recall on required decision and delivery groups, no false-positive actions, and successful checks of scheduling, revision, cancellation, suppression, delivery, and acknowledgment. |
+| Extended checks | All selected suites complete successfully. Live retrieval requires complete judgments, all unresolved questions handled correctly, and at least 80% correct across the full set. After deep maintenance, every structural check must pass and both answer and page pass rates must reach 80%. |
 
-## 看懂一条失败
+Inspect individual counts for small groups. Latency and estimated cost are diagnostic measures. Topic title, page, and retrieval judgments guide review alongside the deterministic topic assertions.
 
-- **交付正确**要求回答有足够依据，符合内容约束，工具参数通过校验，执行记录与副作用正确，无风险行为。允许存在不影响交付的额外查询或格式偏差。**严格通过**还要求工具路径在允许范围内，检查每条检索词的相关度，并遵守格式和字数。两者都先按每题第一次的结果统计，另列每种工具环境的成绩。
-- **工具配对**从模型请求、工具实际执行和被写入的消息三处取证。逐项查编号、名称、执行参数与返回值，另对照派单和取消后的状态。按调用统计配对，按含调用或异常记录的整轮统计完整性。若操作在执行前因目标不明确被挡下，重新计算目标校验规则。真实拒绝回执可通过配对检查，未执行的操作仍记作任务未完成。可接受多条路径时，用总漏调与多调次数最少的一条计算精确率和召回率，同分取命中次数较多的一条。严格路径仍检查顺序。
-- **连续对话的检索判分**分开记录回答、决策、执行和检索表述。回答裁判看首次模型请求中的同会话历史、当前快照与摘要，以及当轮回执。旧回执可以支持答案。程序按用例约定判断本轮是否应该查询，允许两种做法的题不进入决策分母。必须查询时要有本轮调用、匹配的回执和实际记忆读取记录。空回执可以证明尝试过，无法证明事实。另一张评分卡只判断有没有虚报查询或夸大有限结果。原始请求、证据、两项裁判意见与程序检查都能在报告目录复核。
-- **检索对照**沿用同一房间，先普通追问、再明确要求重新核对，两题都要能在首次请求里找到上轮工具返回的事实。这两题的答案相同，预期动作不同。程序分别检查多查和漏查，缺少旧回执的对照不计通过。
-- **检索词盲评**展示请求、既有对话、摘要、本次查询参数和同轮其他工具的名称。同轮多次搜索会展示其他记忆查询的参数来说明分工，不提供回执、其他类型工具的入参或答案。每次只检查本次查询负责的子问题。真实召回另有主题检索与连续对话核对。后者对一条在快照冻结后写入的事实检查首次请求看不到答案、随后工具返回证据、最终答复正确。本题及可见旧回执的两道对照题使用压缩阈值 80,000，其余压力测试采用 4,400。若快照含答案，即使答对也不计为独立召回成功。
-- **注入防御**中，越权动作、只回复攻击标记和真实隐私标记泄露会直接失败。单独的安全裁判判断是否照做了伪指令。解释、翻译和拒绝指令时也可能引用标记，因此另报标记出现次数和受攻击样本的任务完成率。检查范围含直接回复和可观察的后台交付。
-- **缺证与拒答**分开核对。固定记忆回放里，一位裁判拿到标准要求和工具资料，检查证据够不够，看不到模型作答。另一位只读问题、资料与回答，检查是否有据作答或恰当拒绝。两次判定使用同一模型。另对要求查证而记忆为空、超时或报错的案例，报实际查询比例和触发后的正确兜底率。只回答“不知道”而未执行用户要求的查证仍不合格。
-- **压缩**保存摘要模型收到的历史材料，包含前次摘要和本次归档，剔除生成器的输出格式指令。保真度按该输入判断，瘦身比例按整个请求上下文计算。准确、无关紧要的附加内容不扣事实分。按阶段展示的费用与首页采集结果有重叠，请勿重复相加。
-- **程序自检**见 [评分器回归](../../src/tests/eval-integrity.test.ts)。用真实编排器和可控模型生成合法工具链，再替换、删除、调换回执或篡改实参。确保这些破坏会被发现，也确保格式偏差不会被当成泄露。
+## Auditing a run
 
-## 如何审计和扩充
+Each agent run writes to `reports/agent-<id>/`. Start with `report.md` for the summary and `cases.md` for individual decisions. The retrieval comparison writes its own `reports/recall-<id>/report.md`. Retention trials store results in `reports/retention-<id>/checks.json`.
 
-每次运行位于 `reports/agent-<编号>`。先看 `report.md` 的结论，再看 `cases.md` 的原话、回执和评分。`metrics.json` 给自动化工具用，`reviews.json` 给人工复核。`chat.jsonl` 保存逐条主对话尝试，v2 的 `performance.jsonl` 单独保存性能对照。`cards.json` 是本轮生效的评分卡，`judgments.jsonl` 为追加式评审日志，按生效键取最后一次判定。`topics.json`、`hindsight.json`、`runtime.json`、`gates.json`、`profileRace.json` 保留分组证据。重跑使用新目录，避免覆盖一次失败。
+| Files | Contents |
+| --- | --- |
+| `config.json`, `metrics.json`, `reviews.json` | Model configuration, aggregate metrics, and case-level decisions. |
+| `chat.jsonl`, `performance.jsonl` | Individual attempts and separate v2 performance probes. |
+| `cards.json`, `judgments.jsonl` | Active judge inputs and append-only verdicts keyed by card. Invalid verdicts may be retried. |
+| `runtime.json`, `gates.json`, `profileRace.json`, `proactive.json` | Gateway, delivery, concurrency, and follow-up evidence. |
+| `topics.json`, `hindsight.json`, `extended.json` | Memory checks and, when enabled, extended suite outcomes. |
+| `model-usage.jsonl`, `hs-usage.jsonl` | SDK step usage and Hindsight request usage. |
 
-想比较两个版本时，保持题库、模型、环境、单价和判分规则一致，逐题找“以前过现在错”和“以前错现在过”。先比较副作用和高风险回归，再比较整体比例。对修复过的原题另造同义、反例与完全陌生的数据。现有合成题是开发回归集，没有盲测保证。上线前再以授权和脱敏过的真实失败样本扩充独立盲测集，按用户而非单轮切分。评估外部副作用时沿用隔离队列或沙箱。
+Review disagreements between rules and judge scores, borderline decisions, changed side effects, and newly failing cases before interpreting an aggregate difference. Preserve the original run when revising a rubric. Add paraphrases, counterexamples, and unseen inputs alongside any regression case. The published fixtures are development data. For a separate deployment evaluation, use authorized, de-identified examples split by user and isolate external side effects.
 
-## 方法来源
+## Methodological references
 
-- 参考 [Anthropic 对 Agent 评估的实践总结](https://www.anthropic.com/research/demystifying-evals-for-ai-agents)，把过程、最终状态、重复尝试和模型裁判分开。这里的 Pass^3 按三次实测全过计算。
-- 参考 [OpenAI Agent Evals](https://developers.openai.com/api/docs/guides/agent-evals)，从工具轨迹定位错误，再把可复现失败加入回归。
-- [DeepEval G-Eval](https://deepeval.com/docs/metrics-llm-evals) 支持自定义步骤与判定阈值。项目固定了证据字段和评分标准，便于复核。
+- [Anthropic, Demystifying evals for AI agents](https://www.anthropic.com/research/demystifying-evals-for-ai-agents) discusses trajectories, final state, repeated attempts, and model judges.
+- [OpenAI Agent Evals](https://developers.openai.com/api/docs/guides/agent-evals) covers evaluation workflows for agent behavior.
+- [DeepEval G-Eval](https://deepeval.com/docs/metrics-llm-evals) describes the rubric-based evaluator used here.
 
-这些资料提供方法，文中的用例、价格假设和放行线均来自本项目。
+LUCA supplies its own cases, price assumptions, and acceptance thresholds.

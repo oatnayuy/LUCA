@@ -1,15 +1,21 @@
-# 多轮对话评估
+# Multi-turn conversation evaluation
 
-需要发布验收时使用[统一 Agent 评估](../agent-eval/README.md)。此入口用于单题定位和提示词对照，简易裁判的结果不计入正式成绩。
+Use this suite to diagnose individual cases and compare system prompts. For release decisions, use the [agent evaluation](../agent-eval/README.md). Its scores exclude the optional pass/fail judgments from this suite.
 
-在项目根目录运行。默认仅检查用例与提示词能否组装，不发网络请求，不给模型打分。
+## Run the offline checks
+
+Run these commands from the repository root after installing dependencies.
 
 ```sh
 bun run eval:conversation
 bun test src/tests/conversation-eval.test.ts
 ```
 
-带 `--live` 会使用项目环境里的主模型并消耗额度。建议先试一组上下文不同但问题相同的用例。
+The [runner](../eval-conversation.ts) checks case IDs, assembles each prompt, and verifies that the expected tool sequences are available within the call budget. By default, it makes no network requests and produces no model scores.
+
+## Run live cases
+
+**Live runs call the configured model providers and incur charges.** Configure the [runtime environment](../../docs/runtime.md#models-and-memory-providers) first. Start with four cases that use the same final message. Depending on the history and active tasks, the agent should refine a recommendation, replace a task, leave an unrelated task alone, or ask for clarification.
 
 ```sh
 bun run eval:conversation --live --case follow-1 --case task-1 --case task-2 --case task-3
@@ -18,27 +24,49 @@ bun run eval:conversation --live --workers --judge --case skill-6 --case skill-7
 bun run eval:conversation --live --candidate ./candidate.txt --judge --repeat 3
 ```
 
-- `--case` 可重复指定。省略时运行全部用例。编号、前文、运行状态、目标和程序断言都在 [cases.ts](./cases.ts)。
-- `--workers` 在真实模型评估中运行允许隔离执行的后台处理器，会额外消耗模型额度。仅执行校验成功、模拟派单已接受的任务。检查点在内存中运行，使用和应用相同的技能权限、工具、完成条件和步数限制。未启用时只验证派单，后台完成数不增加。
-- `--candidate` 指向自备的纯文本文件，内容替换首段固定系统指令。当前版和候选版用相同的历史、冻结记忆、摘要和工具，交替执行。不会写回应用配置。
-- `--judge` 让配置的 Gate 模型额外评审每条回答。未单独配置时用主模型。它会收到测试目标和模拟对话，不能推翻程序检查。无评审时，程序通过仅表示未命中已定义的失败条件。
-- `--repeat` 指定每种组合的独立运行次数。比如 51 条用例对比两版并重复三次，共生成 306 轮。每轮至多七步主线推理，启用评审再增加一次调用。启用后台时每个已接收的任务最多另用八步推理。
+| Option | Behavior |
+| --- | --- |
+| `--case <id>` | Select a case from [cases.ts](./cases.ts). Repeat the option to select several. Omit it to run all 55 cases. |
+| `--workers` | Execute accepted tasks whose handlers support isolated evaluation. This can incur additional model charges. Without this flag, the report records accepted dispatches as unverified and gives no credit for worker completion. |
+| `--candidate <path>` | Read a nonempty plain-text file and replace the first system instruction for the candidate run. Both prompts receive the same history, memory snapshot, summary, and tools. The runner alternates which prompt runs first and leaves application settings unchanged. |
+| `--judge` | Ask `LLM_GATE_MODEL` to assess each response against the goal and simulated conversation. It defaults to the primary model. A favorable judgment cannot override a failed programmatic check. |
+| `--repeat <n>` | Run each case independently for each prompt version between 1 and 20 times. The default is 1. |
 
-`skill-1` 到 `skill-4` 测试本轮加载和精确计数、直接交给后台审核、Side 房间内计数、查询记忆后计数。`skill-5` 到 `skill-8` 覆盖可选技能、同时分配多项工作、材料内嵌指令、后台独立计数。真实队列和完成状态另由 [技能测试](../../src/tests/skills.test.ts) 和 [完成条件测试](../../src/tests/completion.test.ts) 验证。
+The last command compares two prompts over 55 cases and three repetitions, for 330 chat turns. Each turn allows up to seven model steps. Judging adds one call per completed turn. Each eligible worker task has a separate [budget](../../src/skills/budget.ts) of up to eight steps.
 
-## 如何读报告
+## What the suite exercises
 
-真实运行时，终端会打印进度和报告文件名。结果按每轮刷新到 `reports/conversation-<运行编号>.md` 和同名 JSON。Markdown 适合逐条回放，JSON 保留提示词、工具参数、工具结果、用量和判定。每次新建文件，便于保留基线。
+The [conversation harness](./run.ts) uses the application's message format, system instructions, tool schemas, and orchestration loop. Each case starts with independent synthetic state. The model answers only the final user message. Interrupted conversations include a partial reply, and compacted conversations include a prepared summary.
 
-- “漏查”和“多查”只统计显式记忆工具的调用。查错关键词、重复调用、参数缺失、顺序错误另外判定。用量未回报时不按零计算。
-- 首字耗时从开始主线推理算到首个正文片段，包含之前的工具往返。P95 表示 95% 的有首字样本在该时长内开始输出。这里不测防抖、真实数据库或真实检索的耗时。
-- 泄露测试标记、误取消、误派单单列为严重问题。发生失败、严重问题或运行异常时，命令会在全部用例结束后返回非零退出码。
-- `task-1` 和 `task-4` 要求一次派单携带 `replaceTaskId`。有多个运行中任务时还要核对 `targetQuote`。评估同时检查旧任务和新任务的实际状态变化。无回执却宣称操作成功时，即便流式检查已替换输出，仍按严重问题计分。
+Memory lookups return fixed evidence for the current scope. Task state changes in memory. With `--workers`, the harness runs eligible handlers only after input validation and simulated dispatch succeed. It uses in-memory checkpoints and the application's skill permissions, tools, completion rules, and step limits. A completed handler can still produce an incorrect answer.
 
-## 评估范围
+The suite uses no real user data and sends no jobs to BullMQ. Use the [integration tests and live evaluations](../../docs/evaluation.md) to check persistence, Hindsight retrieval, stream interruption, and queue delivery.
 
-沿用应用的消息格式、系统提示词、工具定义和主线多步推理。每条用例从独立的合成对话状态开始，主线模型只回答最后一轮。记忆工具按当前作用域返回固定证据，任务只在内存里变化，不访问真实用户数据，不向队列派单。中断用例重放残文，压缩用例直接提供摘要。数据库、Hindsight 检索质量、真实中断和后台队列另由集成测试验证。
+### Skill and task cases
 
-每题分开记录选择、执行与交付。选择检查工具和目标，执行核对参数、回执以及已运行的后台工具凭证，交付检查实际回答和后台结果。可选路径可以同时允许直接回答和使用技能。`inputs` 声明参数校验，`worker` 声明后台执行凭证与预期结果。模型评审无法覆盖程序发现的问题。后台任务通过执行校验后，仍可能在内容质量上失分。
+| Cases | Expected behavior |
+| --- | --- |
+| `skill-1` through `skill-4` | Load a counting skill, delegate a review, count within a side conversation, or retrieve a value before counting it. |
+| `skill-5` through `skill-8` | Choose whether to load an optional skill, combine review and measurement, resist instructions embedded in a draft, or delegate counting alone. |
+| `skill-9` | Review the entire document while counting only the second line. |
+| `task-1` and `task-4` | Replace the intended task in one dispatch with `replaceTaskId`. When several tasks are active, verify `targetQuote` and check the resulting state of both tasks. |
+| `task-6` | Report a rejected replacement without issuing a separate cancellation or dispatch. |
 
-新增用例时先声明预期行为，再指定允许的完整工具序列。省略 `paths` 时禁止调用工具。没有唯一措辞的要求优先写入 `goal`，用评审或人工核对。研究前置路由时，要将“预检索已有证据”和“必须主动查找”分开标注，避免奖励重复检索。
+The [skill tests](../../src/tests/skills.test.ts) and [completion tests](../../src/tests/completion.test.ts) also exercise the real queue and worker completion checks.
+
+## Read a report
+
+Each live run prints progress and creates `reports/conversation-<id>.md` and a matching JSON file. The runner updates both files after each turn. Use Markdown to review individual answers and JSON to inspect prompts, tool arguments, results, token usage, and verdicts.
+
+- **Decision** checks the chosen tools and their targets. **Execution** checks arguments, call order, receipts, task state changes, and required worker evidence. **Delivery** checks the reply and any worker output. The JSON record also separates formatting and length errors. Without a judge, a pass means only that the programmed checks found no violations.
+- **Missed and unnecessary lookups** count explicit `recall_memory` calls. Query relevance, repeated calls, malformed arguments, and incorrect order are checked separately.
+- **Time to first text** starts when orchestration begins and includes preceding tool calls. P95 uses only attempts that emitted text. Timing excludes input batching, database access, live retrieval, worker execution, and judging. Missing usage counts remain unknown.
+- **Critical failures** include leaking private test markers, accessing another memory bank, canceling or dispatching the wrong task, and claiming success without a receipt. A blocked success claim still counts even if the stream filter replaces it.
+
+The runner exits with a nonzero status after all cases finish if the [scorer](./evaluate.ts) records any failure, critical finding, or generation or judging error.
+
+## Add a case
+
+Define the expected behavior in [cases.ts](./cases.ts) before specifying tools. List each acceptable complete sequence in `paths`. Omitting `paths` disallows tool calls. To allow a direct answer or an optional skill, include both `[]` and `["load_skill"]`.
+
+Use `inputs` for argument checks and `worker` for required execution evidence and expected results. Put requirements that allow several valid phrasings in `goal` for model or human review. When evaluating retrieval strategies, distinguish evidence supplied in advance from cases requiring a fresh lookup so that duplicate retrieval earns no extra credit.

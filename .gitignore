@@ -1,9 +1,36 @@
+# Dependencies and build output
 node_modules/
+.venv/
+.venv-eval/
+__pycache__/
+*.py[cod]
+*.tsbuildinfo
+/dist/
+
+# Credentials and local overrides
 .env
 .env.*
 !.env.example
+/.secrets/
+/secrets/
+*.key
+*.pem
+*.p12
+*.pfx
+*.key.txt
+*-api-key.txt
 
-.DS_Store
-
-.venv-eval/
+# Test results and local evaluation inputs
 /reports/
+/coverage/
+/.deepeval/
+.pytest_cache/
+/candidate.txt
+*.log
+
+# Local tools and OS metadata
+.idea/
+.vscode/
+/.codex/
+.DS_Store
+*.swp

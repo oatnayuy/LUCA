@@ -1,0 +1,50 @@
+version: 2
+updates:
+  # Group minor and patch updates by ecosystem. Review major upgrades separately.
+  - package-ecosystem: "bun"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 2
+    groups:
+      bun-packages:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: "pip"
+    directory: "/scripts/agent-eval"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 1
+    groups:
+      evaluation-judge:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 1
+    groups:
+      ci-actions:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 1
+
+  - package-ecosystem: "docker-compose"
+    directories:
+      - "/"
+      - "/infra"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 2
+    groups:
+      service-images:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]

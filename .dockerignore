@@ -1,0 +1,11 @@
+# Only the runtime, migration files and locked manifests belong in the build.
+**
+!package.json
+!bun.lock
+!src/**/*.ts
+src/tests/
+src/tests/**
+!drizzle/*.sql
+!drizzle/meta/_journal.json
+!infra/entrypoint.sh
+!scripts/container-health.ts

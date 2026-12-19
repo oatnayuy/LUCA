@@ -49,3 +49,34 @@ jobs:
           cache-dependency-path: scripts/agent-eval/requirements.txt
       - run: python -m pip install -r scripts/agent-eval/requirements.txt
       - run: python scripts/agent-eval/test_judge.py
+
+  deployment:
+    name: Docker deployment and task delivery
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      LUCA_DEPLOY_PROJECT: luca-ci
+      LUCA_DEPLOY_PORT: "13001"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Deploy with synthetic provider keys
+        run: ./deploy.sh
+        env:
+          OPENAI_API_KEY: synthetic-openai-only
+          SILICONFLOW_API_KEY: synthetic-siliconflow-only
+      - name: Check the published gateway and run a queued task without inference
+        run: |
+          token=$(./deploy.sh token)
+          curl -fsS "http://127.0.0.1:${LUCA_DEPLOY_PORT}/inbox" -H "Authorization: Bearer $token"
+          stack() { docker compose -p "$LUCA_DEPLOY_PROJECT" --env-file .env.deploy -f compose.deploy.yml "$@"; }
+          stack config --format json | jq -e '[.services | to_entries[] | select(.value.ports | length > 0) | .key] == ["gateway"]'
+          stack exec -T gateway sh -ec 'test "$(id -u)" != 0 && test ! -e /app/.env.deploy && test ! -e /app/src/tests/gatewayFixture.ts'
+          stack exec -T -w /app/src gateway /app/infra/entrypoint.sh - < scripts/test-deploy.ts
+      - name: Show container status on failure
+        if: failure()
+        run: ./deploy.sh status
+      - name: Stop the disposable project
+        if: always()
+        run: if [ -f .env.deploy ]; then ./deploy.sh down; fi

@@ -53,6 +53,6 @@ secrets:
   openai_key:
     environment: OPENAI_API_KEY
   siliconflow_key:
-    file: ${SILICONFLOW_API_KEY_FILE:?Set the path to the SiliconFlow key file}
+    file: ${SILICONFLOW_API_KEY_FILE:-./.secrets/siliconflow_key}
 volumes:
   qwen3_06b_1024:

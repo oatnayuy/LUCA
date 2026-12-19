@@ -9,6 +9,8 @@ LUCA is a TypeScript backend for conversational AI agents. It provides resumable
 
 A user can request a document review, continue chatting, and close the application before the review finishes. LUCA saves the result and its inbox notification in a single PostgreSQL transaction. When the user returns, the client can retrieve the review without resubmitting the document.
 
+[Offline demo](#offline-demo) · [Docker deployment](#docker-deployment) · [Manual setup](#quick-start) · [HTTP API](#http-api) · [Benchmarks](BENCHMARKS.md)
+
 ## Offline demo
 
 Install [Bun](https://bun.sh/) 1.4 or later. After dependency installation, the demo runs without network access, API keys, Docker, or a database.
@@ -25,6 +27,18 @@ The demo queues a schedule review and asks who approves releases. Only the main 
 ![Terminal recording of the offline demo. The side conversation lacks the approval contact. The worker verifies two lines and the returning client reads the scheduling conflict.](docs/assets/demo.gif)
 
 The [demo](scripts/demo.ts) runs LUCA's orchestration loop, skill validation, memory key selection, and worker completion checks. It scripts the model and client and keeps the queue, memory banks, and inbox in memory. The recording includes pauses for readability. See the [HTTP walkthrough](docs/walkthrough.md) for responses captured with the gateway, PostgreSQL, Redis, and BullMQ.
+
+## Docker deployment
+
+From the repository root on `main`, run the following command with Bash, OpenSSL, and Docker Compose installed.
+
+```sh
+./deploy.sh
+```
+
+On first use, enter distinct OpenAI and SiliconFlow API keys at the hidden prompts. The script creates a private `.env.deploy` file, builds the application, starts PostgreSQL, Redis, and Hindsight, applies migrations, and waits for the gateway and worker to become healthy. Only the gateway is published at `http://127.0.0.1:3000`. Live requests can incur provider charges.
+
+Run `./deploy.sh status` to inspect the services or `./deploy.sh down` to stop them while retaining data. The [deployment guide](docs/deployment.md) covers the first authenticated request, configuration, backups, and upgrades. This feature is available on `main` after v0.1.0.
 
 ## Architecture
 
@@ -55,7 +69,7 @@ See the [conversation lifecycle](docs/architecture.md#conversation-lifecycle) fo
 
 ## Quick start
 
-Install **Bun 1.4 or later** and **Docker with Docker Compose**. Run all commands from the repository root. For an existing deployment, review the [upgrade notes](docs/runtime.md#upgrading-an-existing-deployment) before starting services.
+For manual development, install **Bun 1.4 or later** and **Docker with Docker Compose**. Skip this section if you used the [Docker deployment](#docker-deployment). Run all commands from the repository root. For an existing deployment, review the [upgrade notes](docs/runtime.md#upgrading-an-existing-deployment) before starting services.
 
 ### 1. Prepare the database and queue
 
@@ -141,7 +155,8 @@ The [benchmark report](BENCHMARKS.md) covers a historical v2 run, including retr
 | --- | --- |
 | [Architecture](docs/architecture.md) | System components, streaming lifecycle, and memory diagrams |
 | [HTTP walkthrough](docs/walkthrough.md) | Review submission, SSE replay, and inbox acknowledgment |
-| [Runtime and deployment](docs/runtime.md) | Provider settings, upgrades, stream recovery, and task delivery |
+| [Docker deployment](docs/deployment.md) | Single-host installation, credentials, upgrades, and troubleshooting |
+| [Runtime configuration](docs/runtime.md) | Provider settings, upgrades, stream recovery, and task delivery |
 | [Skills and workers](docs/skills.md) | Built-in skills, task payloads, and completion checks |
 | [Long-term memory](docs/memory.md) | Topic extraction, retrieval, and scheduled maintenance |
 | [Follow-ups](docs/follow-ups.md) | Reminders, application events, and discovery policies |

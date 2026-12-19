@@ -1,8 +1,10 @@
 # Runtime and deployment
 
-Follow the [quick start](../README.md#quick-start) for a new local installation. The [gateway and worker](../src/gateway/runtime.ts) share the same database, Redis namespace, model configuration, and memory service. Use a separate PostgreSQL database for each environment. Changing `REDIS_PREFIX` alone leaves the task tables shared.
+Use the [Docker deployment](deployment.md) to run the complete stack or the [manual quick start](../README.md#quick-start) to run Bun on the host. The [gateway and worker](../src/gateway/runtime.ts) share the same database, Redis namespace, model configuration, and memory service. Use a separate PostgreSQL database for each environment. Changing `REDIS_PREFIX` alone leaves the task tables shared.
 
 ## Upgrading an existing deployment
+
+For an installation created by `./deploy.sh`, follow the [Docker upgrade procedure](deployment.md#upgrade-and-stop). The settings below apply to manually managed services.
 
 - Preserve `DATABASE_URL`, `REDIS_URL`, and `REDIS_PREFIX`. LUCA derives queue names and memory partitions from the prefix.
 - If the Compose project name has changed, set `LUCA_STACK_ID` to the previous base project name. Match `LUCA_DB_USER`, `LUCA_DB_PASSWORD`, `LUCA_DB_NAME`, and `TEST_DATABASE_URL` to the existing installation. Run `bun run db:migrate` before restarting both processes.

@@ -44,6 +44,12 @@ python3.13 -m venv .venv-eval
 
 Live evaluations are optional and can incur provider charges. If you report a measurement, include the suite edition, model configuration, sample size, and failed or skipped attempts. See [the benchmark report](BENCHMARKS.md) for an example.
 
+## Dependency updates
+
+[Dependabot](.github/dependabot.yml) checks the Bun manifest and lockfile, Python judge requirements, GitHub Actions, the Bun base image, and Compose images weekly. Minor and patch updates are grouped by ecosystem where configured. Review major upgrades separately. GitHub security updates can also open pull requests between scheduled checks.
+
+Review the upstream release notes and CI results before merging. Pay particular attention to database upgrades, memory index compatibility, and worker retries. Keep the Bun version in [CI](.github/workflows/ci.yml) aligned with the [Dockerfile](Dockerfile) when updating the runtime. Check unversioned service images manually. Dependency pull requests require a human merge. Deployments change only when an operator updates the checkout and runs the [deployment script](docs/deployment.md).
+
 ## Open a pull request
 
 - Keep the change focused. Add a regression test for behavior changes and update the relevant English documentation.

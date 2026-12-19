@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Deploy the gateway, worker, PostgreSQL, Redis, and Hindsight with [one command](docs/deployment.md). The deployment uses separate credentials and volumes, runs migrations, and checks service readiness.
+- Exercise the Docker deployment in CI with synthetic keys and verify that the worker delivers a task result to the authenticated inbox.
+- Configure weekly [Dependabot updates](.github/dependabot.yml) for Bun, Python, GitHub Actions, Docker, and Compose.
+
 ## [0.1.0](https://github.com/oatnayuy/LUCA/releases/tag/v0.1.0) - 2026-12-19
 
 First tagged release of LUCA, a TypeScript backend for conversational AI agents.

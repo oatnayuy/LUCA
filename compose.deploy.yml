@@ -1,0 +1,122 @@
+name: luca-deploy
+
+x-runtime: &runtime
+  image: ${COMPOSE_PROJECT_NAME}-runtime:local
+  pull_policy: never
+  init: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+x-inference: &inference
+  REDIS_URL: redis://redis:6379
+  REDIS_PREFIX: luca
+  HINDSIGHT_BASE_URL: http://hindsight:8888
+  LLM_PRIMARY_MODEL: ${LLM_PRIMARY_MODEL:-openai:gpt-5.4-mini}
+  LLM_FALLBACK_MODEL: ${LLM_FALLBACK_MODEL:-openai:gpt-5.4}
+  CONTEXT_THRESHOLD_TOKENS:
+  KEEP_RECENT_TOKENS:
+  PROACTIVE_CONFIG:
+  DREAMING_CONFIG:
+
+x-service: &service
+  <<: *runtime
+  restart: unless-stopped
+  stop_grace_period: 90s
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+    redis:
+      condition: service_healthy
+    hindsight:
+      condition: service_healthy
+
+x-health: &health
+  interval: 10s
+  timeout: 6s
+  retries: 6
+  start_period: 15s
+  start_interval: 2s
+
+services:
+  postgres:
+    extends:
+      file: compose.yml
+      service: postgres
+    restart: unless-stopped
+    ports: !reset []
+    environment:
+      POSTGRES_USER: luca
+      POSTGRES_DB: luca
+      POSTGRES_PASSWORD: !reset null
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets: [postgres_password]
+
+  redis:
+    extends:
+      file: compose.yml
+      service: redis
+    ports: !reset []
+    restart: unless-stopped
+
+  hindsight:
+    extends:
+      file: compose.hindsight.yml
+      service: hindsight
+    ports: !reset []
+    healthcheck:
+      <<: *health
+      start_period: 150s
+      test:
+        - CMD
+        - python3
+        - -c
+        - |
+          import json, urllib.request
+          with urllib.request.urlopen("http://127.0.0.1:8888/health", timeout=4) as r:
+              raise SystemExit(json.load(r).get("status") != "healthy")
+
+  migrate:
+    <<: *runtime
+    build: .
+    command: ["src/db/migrate.ts"]
+    secrets: [postgres_password]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  gateway:
+    <<: *service
+    environment:
+      <<: *inference
+      HOST: 0.0.0.0
+      PORT: "3000"
+    ports:
+      - "127.0.0.1:${LUCA_DEPLOY_PORT:-3000}:3000"
+    secrets: [postgres_password, openai_key, auth_secret]
+    healthcheck:
+      <<: *health
+      test: ["CMD", "/app/infra/entrypoint.sh", "scripts/container-health.ts", "gateway"]
+
+  worker:
+    <<: *service
+    command: ["src/worker.ts"]
+    environment: *inference
+    secrets: [postgres_password, openai_key]
+    healthcheck:
+      <<: *health
+      test: ["CMD", "/app/infra/entrypoint.sh", "scripts/container-health.ts", "worker"]
+
+secrets:
+  postgres_password:
+    environment: LUCA_DEPLOY_DB_PASSWORD
+  auth_secret:
+    environment: LUCA_DEPLOY_AUTH_SECRET
+  openai_key:
+    environment: LUCA_DEPLOY_OPENAI_KEY
+  siliconflow_key:
+    environment: LUCA_DEPLOY_SILICONFLOW_KEY
+
+volumes:
+  postgres:
+  redis:
+  qwen3_06b_1024:

@@ -161,7 +161,7 @@ function wordMatcher(text: string) {
 }
 
 // Offer a copyable reference, never a selected task. Keep the hint inside the untrusted ledger.
-function withReferences(text: string, tasks: LedgerItem[]) {
+export function withReferences(text: string, tasks: LedgerItem[]) {
   const active = tasks.filter(activeTask);
   if (active.length < 2) return { items: tasks, unresolved: false };
   const shared = wordMatcher(text);

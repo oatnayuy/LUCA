@@ -114,7 +114,7 @@ async function perform(close: Array<() => Promise<unknown> | void>) {
     check(url && ["127.0.0.1", "localhost", "[::1]"].includes(new URL(url).hostname), "需要本机 Postgres、Redis 和 Hindsight");
   }
   for (const model of [env.LLM_PRIMARY_MODEL, env.LLM_FALLBACK_MODEL, env.LLM_SUMMARY_MODEL, env.LLM_GATE_MODEL]) {
-    check(!model || model.startsWith("ark:"), "主、备、摘要和 Gate 均须配置方舟模型");
+    check(!model || /^(ark|openai):/.test(model), "演示使用 OpenAI 或方舟模型");
   }
   const { db, close: closeDb } = connectDatabase(env.DATABASE_URL);
   close.push(closeDb);
@@ -160,8 +160,8 @@ async function perform(close: Array<() => Promise<unknown> | void>) {
         return { ...params, tools, toolChoice: { type: "tool", toolName: name } };
       },
       async wrapStream({ params, doStream }) {
-        const sessionId = params.providerOptions?.ark?.prompt_cache_key;
-        check(typeof sessionId === "string", "本轮缺少方舟会话关联键");
+        const sessionId = params.providerOptions?.openai?.promptCacheKey ?? params.providerOptions?.ark?.prompt_cache_key;
+        check(typeof sessionId === "string", "本轮缺少会话关联键");
         const id = await redis.get(generationKeys(prefix, sessionId).processing);
         check(id, "真实模型请求缺少正在执行的 generation");
         const meter: Usage = { model: model.modelId };
@@ -309,7 +309,7 @@ async function perform(close: Array<() => Promise<unknown> | void>) {
     return seconds(performance.now() - start);
   }
 
-  note("本次使用独立的合成用户与队列。对话由方舟 " + svc.models.primary.modelId + " 生成；缓存用量取自供应商结束帧，多步调用相加。所有引用框保留实际原文。");
+  note("本次使用独立的合成用户与队列。对话由 " + svc.models.primary.modelId + " 生成。缓存用量取自供应商结束帧，多步调用相加。所有引用框保留实际原文。");
   scene("第一幕 · 连发、打断与重连");
   const a = run + "-reading";
   const fragments = ["在吗", "我想问个事", "这周末想找个安静地方待着看书"];
@@ -347,7 +347,7 @@ async function perform(close: Array<() => Promise<unknown> | void>) {
 
   scene("第二幕 · 后台调研时还能聊天，也能改主意");
   const b = run + "-tasks";
-  note("演示为规定的工具步骤选择真实工具；方舟填写参数，网关执行并落库。ReAct 示例的内侧工具查询本地引用码，慢任务使用注册表里的十秒测试处理器。");
+  note("演示为规定的工具步骤选择真实工具。模型填写参数，网关执行并落库。ReAct 示例的内侧工具查询本地引用码，慢任务使用注册表里的十秒测试处理器。");
   hold = Promise.withResolvers<void>();
   const dispatchTurn = await chat(b, research);
   const background = await dispatched(dispatchTurn);

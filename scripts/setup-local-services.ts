@@ -3,8 +3,15 @@ import { chmod, rename, writeFile } from "node:fs/promises";
 
 const envPath = ".env";
 const servicesPath = ".env.services";
-if (!await Bun.file(envPath).exists() || !(process.env.ARK_API_KEY || process.env.API_KEY)) {
-  throw new Error("Create .env from .env.example and set ARK_API_KEY (or API_KEY) before setup");
+if (!await Bun.file(envPath).exists()) {
+  throw new Error("Create .env from .env.example before setup");
+}
+const primary = process.env.LLM_PRIMARY_MODEL || "openai:gpt-5.4-mini";
+const fallback = process.env.LLM_FALLBACK_MODEL ||
+  (primary.startsWith("ark:") ? "ark:doubao-seed-2-1-pro-260915" : "openai:gpt-5.4");
+for (const spec of [primary, fallback]) {
+  if (spec.startsWith("openai:") && !process.env.OPENAI_API_KEY?.trim()) throw new Error("Set OPENAI_API_KEY in .env");
+  if (spec.startsWith("ark:") && !(process.env.ARK_API_KEY || process.env.API_KEY)) throw new Error("Set ARK_API_KEY in .env");
 }
 if (await Bun.file(servicesPath).exists()) {
   throw new Error(".env.services already exists. Reuse it with Docker Compose");
@@ -20,10 +27,8 @@ services.LANGFUSE_LOCAL_EMAIL = "luca-local@example.test";
 
 const settings = {
   AUTH_SECRET: (process.env.AUTH_SECRET?.length ?? 0) >= 32 ? process.env.AUTH_SECRET! : secret(),
-  LLM_PRIMARY_MODEL: process.env.LLM_PRIMARY_MODEL?.startsWith("ark:")
-    ? process.env.LLM_PRIMARY_MODEL : "ark:deepseek-v4-1-flash-261017",
-  LLM_FALLBACK_MODEL: process.env.LLM_FALLBACK_MODEL?.startsWith("ark:")
-    ? process.env.LLM_FALLBACK_MODEL : "ark:doubao-seed-2-1-pro-260915",
+  LLM_PRIMARY_MODEL: primary,
+  LLM_FALLBACK_MODEL: fallback,
   HINDSIGHT_BASE_URL: process.env.HINDSIGHT_BASE_URL || "http://127.0.0.1:18888",
   LANGFUSE_BASE_URL: "http://127.0.0.1:13000",
   LANGFUSE_PUBLIC_KEY: "pk-lf-" + secret(),

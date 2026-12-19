@@ -67,6 +67,8 @@ export function startBenchmarkWorker({ db, redis, prefix, model, memory, dispatc
             "Keep private memory out of titles and payloads. Return a JSON decision. Available task schemas: " + JSON.stringify(catalog),
           prompt: untrusted(JSON.stringify({ triggerType: event.triggerType, payload: event.payload, memory: snapshot.slice(0, 12000) })),
           output: Output.object({ schema: decision }), timeout: 15_000, maxRetries: 0,
+          // Task payloads depend on the selected handler. Validate the open map locally.
+          providerOptions: { openai: { strictJsonSchema: false } },
         });
         const { shouldAct, taskType, title, taskPayload } = output;
         if (!shouldAct || !taskType || !title?.trim() || !taskPayload) return null;

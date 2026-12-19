@@ -1,5 +1,6 @@
 import { parseProactiveConfig } from "../../src/proactive/config";
 import { wrapLanguageModel } from "ai";
+import { saveBankUsage } from "./hs-usage";
 import { eq } from "drizzle-orm";
 import type { WorkerEnv } from "../../src/config/env";
 import { atomicUnits } from "../../src/context/assembler";
@@ -29,7 +30,8 @@ function measured(model: ModelV4, calls: Call[], inputs?: string[]) {
   return wrapLanguageModel({ model, middleware: {
     async wrapStream({ params, doStream }) {
       inputs?.push(JSON.stringify(params.prompt));
-      const call: Call = { model: model.modelId, started: now(), cacheKey: !!params.providerOptions?.ark?.prompt_cache_key };
+      const key = model.provider.startsWith("openai.") ? params.providerOptions?.openai?.promptCacheKey : params.providerOptions?.ark?.prompt_cache_key;
+      const call: Call = { model: model.modelId, started: now(), cacheKey: typeof key === "string" && key.length > 0 };
       calls.push(call);
       const stream = await doStream();
       return { ...stream, stream: stream.stream.pipeThrough(new TransformStream({
@@ -62,7 +64,7 @@ export async function read(response: Response, onText?: () => void) {
         if (!event) continue;
         const data = JSON.parse(frame.match(/^data: (.+)$/m)![1]);
         if (event === "ready") { id = data.generationId; sessionId = data.sessionId; }
-        if (event === "delta") { first ??= now(); text += data.text; onText?.(); }
+        if (event === "delta" && data.text) { first ??= now(); text += data.text; onText?.(); }
         if (event === "done" || event === "interrupted" || event === "failed") terminal = event;
       }
     }
@@ -199,9 +201,12 @@ async function performanceRun(env: WorkerEnv) {
     try {
       await memory.drain();
       for (const id of banks) {
-        const r = await fetch(env.HINDSIGHT_BASE_URL.replace(/\/$/, "") + "/v1/default/banks/" + id, {
+        const url = env.HINDSIGHT_BASE_URL.replace(/\/$/, "") + "/v1/default/banks/" + id;
+        const headers: Record<string, string> = env.HINDSIGHT_API_KEY ? { Authorization: "Bearer " + env.HINDSIGHT_API_KEY } : {};
+        await saveBankUsage(url, headers);
+        const r = await fetch(url, {
           method: "DELETE", signal: AbortSignal.timeout(15000),
-          headers: env.HINDSIGHT_API_KEY ? { Authorization: "Bearer " + env.HINDSIGHT_API_KEY } : {},
+          headers,
         });
         if (!r.ok && r.status !== 404) throw new Error("Isolated bank cleanup failed");
       }

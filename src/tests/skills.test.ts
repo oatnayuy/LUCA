@@ -137,7 +137,7 @@ test("skill eval checks arguments even when a guessed final answer is correct", 
   expect(extraCheck.errors).toContain("派单原文或检查项不一致");
   const background = await runTurn(scenario("skill-2"), new MockLanguageModelV4({ doStream: [
     step("dispatch_async_task", { ...review, payload: {
-      skill: review.payload.skill, text: review.payload.text, objective: "检查矛盾",
+      skill: review.payload.skill, text: "同一周内，这份稿件周三交稿，周四才能开写。", objective: "检查时间安排是否有矛盾",
     } }), reply("已排队。"),
   ] }));
   expect(background.errors).toEqual([]);

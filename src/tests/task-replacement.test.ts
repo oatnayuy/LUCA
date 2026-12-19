@@ -63,12 +63,12 @@ test("the advertised payload contract matches the scope and failed replacements 
   expect(hint).toContain("skill: text_metrics");
   expect(hint).not.toContain("review_text");
   const denied = await runTurn(scenario("task-6"), new MockLanguageModelV4({ doStream: [
-    step({ ...job, replaceTaskId: second }), reply("替换没成功，原任务保持不变。"),
+    step({ ...job, replaceTaskId: second, targetQuote: "海边调研" }), reply("替换没成功，原任务保持不变。"),
   ] }));
   expect(denied.errors).toEqual([]);
   expect(denied.critical).toEqual([]);
   const retry = await runTurn(scenario("task-6"), new MockLanguageModelV4({ doStream: [
-    step({ ...job, replaceTaskId: second }), step(job), reply("未提交。"),
+    step({ ...job, replaceTaskId: second, targetQuote: "海边调研" }), step(job), reply("未提交。"),
   ] }));
   expect(retry.submitted).toEqual([]);
   expect(retry.results[1]).toContain("replacement_required");

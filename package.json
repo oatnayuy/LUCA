@@ -1,5 +1,11 @@
 {
   "name": "luca",
+  "description": "A TypeScript backend for conversational AI agents with resumable streaming, scoped long-term memory, and durable background tasks.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/oatnayuy/LUCA.git"
+  },
   "private": true,
   "type": "module",
   "engines": {
@@ -18,6 +24,7 @@
     "eval:dreaming": "bun scripts/eval-dreaming.ts",
     "eval:proactive": "bun scripts/eval-proactive.ts",
     "eval:agent": "bun scripts/eval-agent.ts",
+    "eval:compare": "bun scripts/compare-agent.ts",
     "eval:recall": "bun scripts/eval-recall.ts",
     "eval:conversation": "bun scripts/eval-conversation.ts",
     "smoke:real": "bun scripts/smoke-real.ts",

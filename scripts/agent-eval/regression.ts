@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
 import { readWorkerEnv } from "../../src/config/env";
+import type { Edition } from "./chat";
 import type { Config, Regression } from "./assess";
+import { judgeConfig } from "./judge-config";
 import { pricesSchema } from "./metrics";
 
 // Include untracked application and evaluation sources. Never read .env or reports here.
@@ -10,10 +12,16 @@ export function version() {
   for (const path of [...files, "bun.lock", "scripts/agent-eval/requirements.txt"].sort()) {
     digest.update(path + "\0").update(readFileSync(path)).update("\0");
   }
-  return "3.0/" + digest.digest("hex");
+  return "4.0/" + digest.digest("hex");
 }
 
-export function config(extended: boolean): Config {
+export function evaluationCurrency(primary = process.env.LLM_PRIMARY_MODEL) {
+  const currency = process.env.EVAL_CURRENCY ?? (primary?.startsWith("openai:") ? "USD" : "CNY");
+  if (currency !== "USD" && currency !== "CNY") throw new Error("EVAL_CURRENCY must be USD or CNY");
+  return currency;
+}
+
+export function config(extended: boolean, edition: Edition = "v2"): Config {
   const env = readWorkerEnv();
   const name = (spec: string) => spec.slice(spec.indexOf(":") + 1);
   for (const address of [env.DATABASE_URL, env.REDIS_URL, env.HINDSIGHT_BASE_URL,
@@ -24,9 +32,9 @@ export function config(extended: boolean): Config {
   return { primary: name(env.LLM_PRIMARY_MODEL), fallback: name(env.LLM_FALLBACK_MODEL),
     discovery: name(env.LLM_DISCOVERY_MODEL ?? env.LLM_GATE_MODEL ?? env.LLM_PRIMARY_MODEL),
     gate: name(env.LLM_GATE_MODEL ?? env.LLM_PRIMARY_MODEL), summary: name(env.LLM_SUMMARY_MODEL ?? env.LLM_FALLBACK_MODEL),
-    judge: name(process.env.EVAL_JUDGE_MODEL ?? env.LLM_FALLBACK_MODEL),
+    ...judgeConfig(env), currency: evaluationCurrency(env.LLM_PRIMARY_MODEL),
     prices: pricesSchema.parse(JSON.parse(process.env.EVAL_PRICES_JSON || "{}")),
-    extended, version: version(), date: new Date().toISOString() };
+    edition, extended, version: version(), date: new Date().toISOString() };
 }
 
 export async function regression(dir: string) {

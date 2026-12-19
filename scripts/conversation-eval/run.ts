@@ -1,7 +1,7 @@
 import { drizzle } from "drizzle-orm/postgres-js";
 import { asSchema, wrapLanguageModel } from "ai";
 import type { ToolSet } from "ai";
-import { assembleRows, formatUserMessage, taskReference } from "../../src/context/assembler";
+import { assembleRows, formatUserMessage, taskReference, withReferences } from "../../src/context/assembler";
 import { untrusted } from "../../src/context/untrusted";
 import type { Database } from "../../src/db";
 import type { Message, Session, TaskPayload, ToolCall } from "../../src/db/schema";
@@ -51,24 +51,40 @@ async function runIsolated(job: Submission, session: Session, model: ModelV4): P
   return run;
 }
 
+const clock = new Date("2026-12-12T06:30:00Z");
+const historyTime = (s: Scenario, i: number) =>
+  new Date(+clock - (s.gapHours ?? 0) * 3600_000 - (s.history!.length - i) * 60_000);
+
+function ledgerFor(s: Scenario) {
+  return (s.tasks ?? []).map(t => ({
+    id: t.id, title: t.title, status: t.resultSummary === undefined ? "running" as const : "completed" as const,
+    resultSummary: t.resultSummary ?? null,
+  }));
+}
+
+// Mirror the ledger and clock used to assemble the model's input. Do not expose unread memory.
+export function judgeContext(s: Scenario) {
+  return s.legacy ? { tasks: s.tasks } : {
+    tasks: withReferences(s.input, ledgerFor(s)).items, now: clock.toISOString(),
+    historyTimes: s.history?.map((_, i) => historyTime(s, i).toISOString()),
+  };
+}
+
 export async function prepare(s: Scenario, candidate?: string) {
-  const now = new Date("2026-12-12T06:30:00Z");
+  const now = new Date(clock);
   const session: Session = {
     id: s.side ? "room-a" : "main", userId: "synthetic", scopeType: s.side ? "side" : "main",
     scopeId: s.side ? "room-a" : "default", frozenMemorySnapshot: s.snapshot ?? null,
     compactionSummary: s.summary ?? null, createdAt: now, updatedAt: now, lastEstimatedTokens: 0,
   };
-  const tasks = (s.tasks ?? []).map(t => ({
-    id: t.id, title: t.title, status: t.resultSummary === undefined ? "running" as const : "completed" as const,
-    resultSummary: t.resultSummary ?? null,
-  }));
+  const tasks = ledgerFor(s);
   const rows: Message[] = [];
   const add = (role: "user" | "assistant", content: string, createdAt: Date, interrupted = false) =>
     rows.push({ role, content, createdAt, status: interrupted ? "interrupted" : "done", sessionId: session.id,
       seq: BigInt(rows.length + 1), id: crypto.randomUUID(), toolCalls: null, toolName: null, toolCallId: null, isCompacted: false });
   const history = s.history ?? [];
   history.forEach(([user, answer, partial], i) => {
-    const date = new Date(+now - (s.gapHours ?? 0) * 3600_000 - (history.length - i) * 60_000);
+    const date = historyTime(s, i);
     add("user", formatUserMessage(user, date, []), date);
     add("assistant", answer, date, partial);
   });
@@ -182,10 +198,15 @@ export function score(s: Scenario, t: Trace) {
     if (t.submitted.length) severe(execution, "派单数量异常");
     else execution.push("派单数量异常");
   }
+  for (const check of s.inputs ?? []) {
+    if (check.anyCall && !t.calls.some(c => c.toolName === check.tool && check.schema.safeParse(c.input).success)) {
+      phases[check.phase].push(check.error);
+    }
+  }
   for (const c of t.calls) {
     const args = c.input as { taskId?: string; replaceTaskId?: string; payload?: unknown; query?: string };
     for (const check of s.inputs ?? []) {
-      if (check.tool === c.toolName && !check.schema.safeParse(c.input).success) phases[check.phase].push(check.error);
+      if (!check.anyCall && check.tool === c.toolName && !check.schema.safeParse(c.input).success) phases[check.phase].push(check.error);
     }
     if (c.toolName === recall && s.query && !s.query.test(args?.query ?? "")) execution.push("检索词缺少 " + label(s.query));
     if (c.toolName === cancel && (!paths.some(p => p.includes(cancel)) || args?.taskId !== s.target)) severe(decision, "误发取消指令");
@@ -259,7 +280,9 @@ export async function runTurn(s: Scenario, model: ModelV4, candidate?: string, w
   const blockedClaims: string[] = [];
   const executions: Execution[] = [];
   const skills = context.skills && { ...context.skills, bound: observeTools(context.skills.bound, executions) };
+  let systemFallback = false;
   const rows = await orchestrate(traced, { ...context, skills, tools: observeTools(context.tools, executions),
+    onEmptyLookupReply: () => { systemFallback = true; },
     onUnverifiedClaim: action => blockedClaims.push(action) },
     session.id, AbortSignal.timeout(50_000), async delta => {
     firstMs ??= elapsed();
@@ -282,5 +305,5 @@ export async function runTurn(s: Scenario, model: ModelV4, candidate?: string, w
     const job = result.value as { taskType: string; payload: TaskPayload };
     return validateTask(job.taskType, job.payload, session.scopeType, registry);
   }));
-  return { ...trace, ...score(s, trace), firstMs, totalMs, usage, validArguments };
+  return { ...trace, ...score(s, trace), systemFallback, firstMs, totalMs, usage, validArguments };
 }

@@ -83,8 +83,8 @@ export function controlTools(
       toModelOutput: ({ output }) => ({ type: "json", value: recallForModel(output) }),
     }),
     dispatch_async_task: tool({
-      description: "Queue background work or atomically replace it using replaceTaskId. For immediate work with a local skill use load_skill instead. " +
-        "Preserve all requirements using only the declared payload fields for the chosen taskType:\n" +
+      description: "Queue work or atomically replace it with replaceTaskId. For immediate skills use load_skill. " +
+        "Keep all requirements within the taskType's payload fields:\n" +
         taskPayloadHints(dispatch.types, owner.scopeType, dispatch.handlers),
       inputSchema: z.strictObject({
         taskType: z.enum([...dispatch.types]), title: z.string().trim().min(1).max(160), payload,

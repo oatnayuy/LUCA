@@ -28,7 +28,10 @@ export function createModels(env: WorkerEnv) {
     const colon = spec.indexOf(":");
     const name = spec.slice(colon + 1);
     switch (spec.slice(0, colon)) {
-      case "openai": return createOpenAI({ apiKey: env.OPENAI_API_KEY }).chat(name);
+      case "openai": {
+        const client = createOpenAI({ apiKey: env.OPENAI_API_KEY });
+        return name.startsWith("gpt-6") ? client.responses(name) : client.chat(name);
+      }
       case "ark": return createOpenAICompatible({
         name: "ark", baseURL: env.ARK_BASE_URL, apiKey: env.ARK_API_KEY,
         includeUsage: true,
@@ -117,9 +120,12 @@ export function routeStream(
             span.end();
           };
           try {
-            const providerOptions = model.provider.startsWith("ark.") && metadata.sessionId
-              ? { ...params.providerOptions, ark: { ...params.providerOptions?.ark, prompt_cache_key: metadata.sessionId } }
-              : params.providerOptions;
+            const providerOptions = { ...params.providerOptions };
+            if (metadata.sessionId && model.provider.startsWith("openai.")) {
+              providerOptions.openai = { ...providerOptions.openai, promptCacheKey: metadata.sessionId };
+            } else if (metadata.sessionId && model.provider.startsWith("ark.")) {
+              providerOptions.ark = { ...providerOptions.ark, prompt_cache_key: metadata.sessionId };
+            }
             const attempt = model.doStream({ ...params, providerOptions, abortSignal: signal });
             const response = await untilAborted(attempt, signal);
             reader = response.stream.getReader();

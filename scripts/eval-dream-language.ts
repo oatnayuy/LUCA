@@ -8,6 +8,7 @@ import { longChat } from "./agent-eval/dream-long";
 import { anchors, judge } from "./agent-eval/judge";
 import type { Card, Verdict } from "./agent-eval/judge";
 import { budget, pricesSchema } from "./agent-eval/metrics";
+import { evaluationCurrency } from "./agent-eval/regression";
 
 if (!process.argv.includes("--live")) throw new Error("Use --live to run paid inference");
 const env = readWorkerEnv();
@@ -87,7 +88,7 @@ for (const v of scores) for (const u of v.usage) costs.push({ model: v.model,
   input: u.prompt_tokens, output: u.completion_tokens, cached: u.prompt_tokens_details?.cached_tokens });
 const prices = pricesSchema.parse(JSON.parse(process.env.EVAL_PRICES_JSON || "{}"));
 const totals = [...new Set(costs.map(c => c.model))].map(id =>
-  budget(costs.filter(c => c.model === id).map(c => ({ ...c, cached: c.cached ?? 0 })), id, prices));
+  budget(costs.filter(c => c.model === id), id, prices));
 const lines = ["# 同一批事实，中英交叉验证", "",
   "从长聊提取后冻结 42 条事实。翻译保留原人名、专名、编号与时间。只测 Hindsight 对原始事实的检索，关闭结论生成，不依赖页面。", "",
   "15 道有答案的问题，只有全部必要事实到齐才算通过。另 3 道未知题只测回答。列名中的数字表示最多查看多少条候选。", "",
@@ -108,7 +109,8 @@ for (const [i] of translations.entries()) lines.push("|" + questions(i).zh + "|"
   return row.full === undefined ? "—" : row.full ? "齐" : "缺";
 }).join("|") + "|" + langs.map(lang => scores.find(v => v.key === lang + "/" + i)!.score).join("|") + "|");
 lines.push("", "此实验不覆盖两种语言的原始对话提取和离线归并。金额按项目配置，未给价格的模型用示例单价，缓存未报时按零命中估算。");
-for (const t of totals) lines.push("", t.model + " " + t.tokens + " tokens，估算 " + t.cost?.toFixed(5) + " 元" + (t.example ? "（示例单价）" : ""));
+for (const t of totals) lines.push("", t.model + " " + (t.tokens ?? "未上报") + " tokens，" +
+  (t.example ? "未定价" : t.cost === null ? "缺少用量" : "估算 " + t.cost.toFixed(5) + " " + evaluationCurrency()));
 await Bun.write(dir + "/report.md", lines.join("\n") + "\n");
 await Bun.write(dir + "/metrics.json", JSON.stringify(totals, null, 2));
 console.log(lines.slice(0,18).join("\n"));

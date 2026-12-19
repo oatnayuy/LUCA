@@ -10,6 +10,7 @@ import type { MemorySession } from "../src/memory/interface";
 import { ReplyStyleSchema } from "../src/memory/replyStyle";
 import { topicBank } from "../src/memory/hindsight/store";
 import { cleanTopicQueue } from "./memory-eval/cleanup";
+import { saveBankUsage } from "./agent-eval/hs-usage";
 
 // SCALE-QA style: interleaved episodes, held-out decisions and deterministic 4-way grading.
 // No answer, distractor or grading rule is sent to the memory service.
@@ -162,6 +163,8 @@ try {
   await memory.drain();
   const cleanup = await Promise.allSettled([
     ...[...scopes, { ...main, userId: run + "-cold" }].map(async scope => {
+      // The cold-start control has no writes, and may not have a bank at all.
+      if (scopes.includes(scope)) await saveBankUsage(bankURL(scope), headers);
       const response = await fetch(bankURL(scope), { method: "DELETE", headers, signal: AbortSignal.timeout(10_000) });
       if (!response.ok && response.status !== 404) throw new Error("Bank cleanup failed");
     }),

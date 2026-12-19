@@ -48,7 +48,7 @@ export function tokenCost(calls:ArmLog[]) {
   const prices=pricesSchema.parse(JSON.parse(process.env.EVAL_PRICES_JSON||"{}"));
   const all=new Set(calls.map(c=>c.model));
   const measured=calls.filter(c=>c.input!=null&&c.output!=null);
-  const sums=[...all].map(m=>budget(measured.filter(r=>r.model===m).map(r=>({...r,cached:r.cached??0})),m,prices));
+  const sums=[...all].map(m=>budget(measured.filter(r=>r.model===m).map(r=>({...r,cached:r.cached??0})),m,prices,[1,0.2,4]));
   return {tokens:sums.reduce((s,v)=>s+(v.tokens??0),0),rmb:sums.reduce((s,v)=>s+(v.cost??0),0),
     missing:calls.length-measured.length,count:calls.length,example:sums.some(v=>v.example),unreported:measured.filter(c=>c.cached==null).length};
 }

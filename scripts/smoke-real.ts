@@ -13,6 +13,8 @@ import { streamKeys } from "../src/gateway/streamBuffer";
 import { inferenceServices, runtimeGateway } from "../src/gateway/runtime";
 import { startTracing } from "../src/llm/telemetry";
 import { ReplyStyleSchema } from "../src/memory/replyStyle";
+import { hindsightBank } from "../src/memory/hindsight";
+import { saveBankUsage } from "./agent-eval/hs-usage";
 import { controlTools } from "../src/orchestrator/controlTools";
 import { connectRedis, taskQueue } from "../src/workers/queue";
 import { runIdleCompaction } from "../src/workers/cron";
@@ -29,8 +31,7 @@ for (const name of requested) {
   }
 }
 const env = readGatewayEnv();
-assert(env.LLM_PRIMARY_MODEL.startsWith("ark:") && env.LLM_FALLBACK_MODEL.startsWith("ark:"), "Both models must use Ark");
-assert.notEqual(env.LLM_PRIMARY_MODEL, env.LLM_FALLBACK_MODEL, "Two distinct Ark model IDs are required");
+assert.notEqual(env.LLM_PRIMARY_MODEL, env.LLM_FALLBACK_MODEL, "Two distinct models are required");
 assert(env.HINDSIGHT_BASE_URL && env.LANGFUSE_PUBLIC_KEY && env.LANGFUSE_SECRET_KEY, "Real Hindsight and Langfuse must be configured");
 for (const endpoint of [env.HINDSIGHT_BASE_URL, env.LANGFUSE_BASE_URL]) {
   assert(["localhost", "127.0.0.1", "[::1]"].includes(new URL(endpoint).hostname), "Use the local Hindsight and Langfuse instances");
@@ -40,6 +41,7 @@ const runId = `real-${crypto.randomUUID()}`;
 const startedAt = new Date().toISOString();
 const config = { ...env, REDIS_PREFIX: runId, WECHAT_APP_ID: undefined, WECHAT_APP_SECRET: undefined };
 const failures: string[] = [];
+const banks = new Set<string>();
 const report = (event: string, data: object) => console.log(JSON.stringify({ runId, event, ...data }));
 const { db, close } = connectDatabase(env.DATABASE_URL);
 const redis = connectRedis(config);
@@ -58,7 +60,7 @@ function gateway(overrides: Partial<GatewayEnv> = {}) {
   const { gateway, memory, summarize } = runtimeGateway({ ...config, ...overrides }, db, redis, tasks.dispatch);
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 30, fetch: gateway.app.fetch });
   return {
-    url: server.url, memory, summarize,
+    url: server.url, memory, summarize, prefix: overrides.REDIS_PREFIX ?? config.REDIS_PREFIX,
     async stop() { await server.stop(true); await gateway.close(); await memory.drain(); },
   };
 }
@@ -108,8 +110,9 @@ async function turn(
     if (type === "ready") {
       result.generationId = data.generationId;
       result.sessionId = data.sessionId;
+      banks.add(hindsightBank(local.prefix, { id: result.sessionId, userId: account, scopeType: scope.scopeType }));
     }
-    if (type === "delta") {
+    if (type === "delta" && data.text) {
       result.text += data.text;
       if (!result.firstDeltaMs) {
         result.firstDeltaMs = Math.round(performance.now() - start);
@@ -181,7 +184,8 @@ try {
   const live = local;
 
   await run("fallback", async () => {
-    const fallback = gateway({ LLM_PRIMARY_MODEL: "ark:luca-smoke-deliberately-unavailable", REDIS_PREFIX: runId + "-fallback" });
+    const provider = env.LLM_PRIMARY_MODEL.split(":")[0];
+    const fallback = gateway({ LLM_PRIMARY_MODEL: provider + ":luca-smoke-deliberately-unavailable", REDIS_PREFIX: runId + "-fallback" });
     try {
       const value = await turn(fallback, runId + "-fallback", "Please reply with the word FALLBACK only.");
       assert.equal(value.status, "done");
@@ -366,6 +370,7 @@ try {
     ]).returning();
     for (const [row, marker] of [[main, "Amber Almanac"], [side, "Silver Atlas"]] as const) {
       local!.memory.ingestTurnAsync(row, "Our public library display title is " + marker + ".", "Recorded.");
+      banks.add(hindsightBank(local!.prefix, row));
       await local!.memory.flush(row);
       await waitFor(async () => (await local!.memory.recall(row, "public library display title")).includes(marker) || undefined,
         45_000, "Hindsight searchable public title", 1000);
@@ -455,6 +460,11 @@ try {
   await tasks.queue.close();
   redis.disconnect();
   await Promise.all([close(), stopTracing()]);
+  if (process.env.AGENT_EVAL_OUTPUT) {
+    const base = env.HINDSIGHT_BASE_URL.replace(/\/$/, "") + "/v1/default/banks/";
+    const headers: Record<string, string> = env.HINDSIGHT_API_KEY ? { Authorization: "Bearer " + env.HINDSIGHT_API_KEY } : {};
+    await Promise.all([...banks].map(id => saveBankUsage(base + id, headers)));
+  }
 }
 
 type Span = { id: string; traceId: string; name: string; model?: string; parentObservationId?: string;

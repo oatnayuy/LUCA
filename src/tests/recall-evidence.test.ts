@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { recallContext, renderEvidence } from "../memory/recall";
 import { decodeEvidence, renderRecall } from "../memory/hindsight/evidence";
 import { createHindsightAdapter } from "../memory/hindsight";
-import { replays } from "../../scripts/agent-eval/replay";
+import { forLiveRecall, replays } from "../../scripts/agent-eval/replay";
 import { queryCards } from "../../scripts/agent-eval/judge";
 import { runTurn } from "../../scripts/conversation-eval/run";
 import { call, finish, MockLanguageModelV4, modelStream, reply } from "./model";
@@ -88,5 +88,6 @@ test("the live arm uses both actual queries and never supplies the fixed recordi
   expect(JSON.parse(cards[0].input).siblingQueries).toEqual([{ query: "refined", includeHistory: true }]);
   expect(JSON.parse(cards[1].input).siblingQueries).toEqual([{ query: "first" }]);
   expect(JSON.stringify(cards)).not.toMatch(/Additional match|Partial match|REFERENCE-ONLY/);
-  expect(replays.filter(s => s.expectUnknown)).toHaveLength(4);
+  expect(replays.filter(s => s.expectUnknown)).toHaveLength(7);
+  expect(replays.map(forLiveRecall).filter(s => s.expectUnknown)).toHaveLength(4);
 });

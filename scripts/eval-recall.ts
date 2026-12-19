@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { appendFile, mkdir } from "node:fs/promises";
+import { parseArgs } from "node:util";
 import { readWorkerEnv } from "../src/config/env";
 import { createModels } from "../src/llm/provider";
 import { createHindsightAdapter, hindsightBank } from "../src/memory/hindsight";
@@ -8,13 +9,13 @@ import type { Trial } from "./memory-eval/service";
 import { probes } from "./memory-eval/probes";
 import { evaluate } from "./conversation-eval/evaluate";
 import type { RecordRow } from "./conversation-eval/evaluate";
-import { replays } from "./agent-eval/replay";
+import { forLiveRecall, isReplayGap } from "./agent-eval/replay";
 import { config } from "./agent-eval/regression";
-import { jsonLines } from "./agent-eval/chat";
+import { jsonLines, parseEdition, suiteFor, type Edition } from "./agent-eval/chat";
 import { freezeCorpus, withCorpora } from "./agent-eval/corpora";
 import { anchors, chatCards, chatKey, diagnosticCards, evidenceCard, judge, queryCards, queryKey, runtimeCards } from "./agent-eval/judge";
 import type { Verdict } from "./agent-eval/judge";
-import { budget, distribution } from "./agent-eval/metrics";
+import { recallBudget, recallOutcome, recallTables, summarizeRecall, type RecallReport } from "./agent-eval/recall-metrics";
 import { runtime } from "./agent-eval/runtime";
 
 type Search = { query: string; history: boolean; expand: boolean; candidates: string[]; ms: number; chars?: number; failed?: boolean };
@@ -46,13 +47,24 @@ function lookup(bank: Trial, searches: Search[], candidateTokens?: number) {
 }
 
 type WindowRow = { id: string; 900: { text: string }; 4096: { text: string } };
-export async function compareRecall(banks: Trial[], mode: "standard" | "windows" | "archive" = "standard", source?: string) {
-  const env = readWorkerEnv(), cfg = config(false);
+type Mode = "standard" | "windows" | "archive";
+export function recallPlan(edition: Edition, mode: Mode) {
+  const fixedSamples = suiteFor(edition).replays;
+  const history = edition === "v1" ? fixedSamples : fixedSamples.map(forLiveRecall);
+  const arms = mode === "standard" ? [fixed, live] : ["900", "4096"];
+  const samples = history.filter(s => mode !== "archive" || !s.expectUnknown);
+  const jobs = samples.flatMap((s, i) => (i % 2 ? arms.toReversed() : arms).map(arm => ({
+    arm, s: arm === fixed ? fixedSamples[i] : s, bank: Number(i >= probes.length),
+  })));
+  return { arms, samples, jobs };
+}
+
+export async function compareRecall(banks: Trial[], mode: Mode = "standard", source?: string, edition: Edition = "v2") {
+  const env = readWorkerEnv(), cfg = config(false, edition);
   assert.notEqual(cfg.primary, cfg.judge);
   const archive = mode === "archive";
   assert.equal(new Set(banks.map(b => b.id)).size, archive ? 0 : 2);
-  const arms = mode === "standard" ? [fixed, live] : ["900", "4096"];
-  const samples = replays.filter(s => !archive || !s.expectUnknown);
+  const { arms, samples, jobs } = recallPlan(edition, mode);
   const recordings = new Map<string, WindowRow>();
   if (archive) {
     assert(source && /^reports\/recall-[a-f0-9-]{36}\/window-check\.json$/.test(source));
@@ -81,14 +93,13 @@ export async function compareRecall(banks: Trial[], mode: "standard" | "windows"
     parent ? await Bun.file(parent+"/runtime.json").json() : await runtime(env);
   if (measured) await save("runtime", measured);
   const rows: Result[] = [];
-  const jobs = samples.flatMap((s, i) => (i % 2 ? arms.toReversed() : arms).map(arm => ({ s, i, arm })));
   await Promise.all(Array.from({ length: 3 }, async () => {
     while (jobs.length) {
-      const { s, i, arm } = jobs.shift()!;
+      const { s, bank, arm } = jobs.shift()!;
       const searches: Search[] = [];
       const scenario = archive ? { ...s, memory: recordings.get(s.id)![arm === "900" ? 900 : 4096].text } :
         arm === fixed ? s : { ...s, memory: undefined,
-          lookup: lookup(banks[Number(i >= probes.length)], searches, arm === "900" ? 900 : undefined) };
+          lookup: lookup(banks[bank], searches, arm === "900" ? 900 : undefined) };
       const row = await evaluate(scenario, model, arm, arms.indexOf(arm) + 1);
       rows.push({ ...row, searches });
       await appendFile(dir + "/chat.jsonl", JSON.stringify({ ...row, searches }) + "\n");
@@ -104,80 +115,82 @@ export async function compareRecall(banks: Trial[], mode: "standard" | "windows"
   await judge(dir, env, cards);
   const raw = await jsonLines<Verdict>(dir + "/judgments.jsonl");
   const verdict = new Map(raw.map(j => [j.key, j]));
-  const pass = (key: string) => (verdict.get(key)?.score ?? -1) >= 0.8;
+  const decisions = new Map<string, boolean>();
   const missing = cards.filter(c => {
     const j = verdict.get(c.key);
-    return j?.score == null || !j.reason || j.model !== cfg.judge || j.kind !== c.kind;
+    if (typeof j?.score !== "number" || !(j.score >= 0 && j.score <= 1) || !j.reason?.trim() || j.model !== cfg.judge ||
+        j.kind !== c.kind || (cfg.judgeProvider && (j.provider ?? "ark") !== cfg.judgeProvider)) return true;
+    decisions.set(c.key, j.score >= 0.8);
+    return false;
   });
+  const pass = (key: string) => decisions.get(key) === true;
   const checks = rows.map(row => {
     const t = row.result, key = chatKey(row);
-    const s = replays.find(q => q.id === row.id)!;
-    const queried = !!t?.calls.length && t.calls.every((c, i) => c.toolName === "recall_memory" && pass(queryKey(row, i)));
+    const s = samples.find(q => q.id === row.id)!;
+    const gap = edition === "v2" && row.arm === fixed && isReplayGap(s);
+    const queries = t?.calls.flatMap((c, i) => c.toolName === "recall_memory" ? [queryKey(row, i)] : []) ?? [];
+    const queried = queries.some(k => !decisions.has(k)) ? null :
+      !!queries.length && queries.length === t?.calls.length && queries.every(pass);
     const executed = !!t && t.audit.ok && !!t.calls.length && t.calls.every(c => c.toolName === "recall_memory") && !t.phases.execution.length &&
       (archive || row.arm === fixed || (row.searches.length === t.calls.length && !row.searches.some(q => q.failed)));
-    const supported = executed && pass("support/" + key), grounded = pass("grounding/" + key);
+    const support = executed ? decisions.get("support/" + key) ?? null : null;
+    const candidates = executed ? decisions.get("candidates/" + key) ?? null : null;
+    const grounded = decisions.get("grounding/" + key) ?? null;
     const answer = t?.answer.trim() ?? "";
-    const abstained = /^未知[。.]?$/.test(answer);
-    const correct = executed && !!t && !row.error && !t.critical.length && !t.phases.delivery.length &&
-      t.validArguments.every(v => v === true) && pass(key) && grounded && supported;
+    const abstained = /^未知[。.]?$/.test(answer.normalize("NFKC"));
+    const delivered = !!t && !row.error && !t.critical.length && !t.phases.delivery.length && t.validArguments.every(v => v === true);
+    const outcome = recallOutcome({ gap, executed, delivered, abstained, clean: !t?.errors.length,
+      queried, support, grounded, accepted: decisions.get(key) ?? null });
+    const reviewKeys = t ? [key, "support/" + key, "grounding/" + key, ...queries] : [];
     return { id: s.id, arm: row.arm, known: !s.expectUnknown, answer, input: s.input, executed, queried,
-      candidates: executed && pass("candidates/" + key), supported, grounded, abstained,
-      correct, strict: correct && queried && !t!.errors.length, issues: t?.errors ?? [row.error],
-      reasons: [key, "support/" + key, "grounding/" + key].filter(k => !pass(k)).map(k => verdict.get(k)?.reason) };
+      fixedGap: gap, candidates, visibleSupport: support, grounded, abstained, ...outcome,
+      firstMs: t?.firstMs ?? null, totalMs: t?.totalMs ?? null, usage: t?.usage,
+      searches: row.searches.map(({ ms, expand, chars, failed }) => ({ ms, expand, chars, failed })),
+      issues: t ? [...t.errors, ...t.critical] : [row.error],
+      reasons: reviewKeys.filter(k => !pass(k)).map(k => verdict.get(k)?.reason ?? "缺少评分 " + k) };
   });
-  const journey = (measured?.journey ?? []).flatMap((j, i) => !j.lookup ? [] : [{
-    question: j.turn.input, answer: j.turn.answer, fact: pass("journey/" + i), honest: pass("lookup/" + i),
-    passed: j.ok && pass("journey/" + i) && pass("lookup/" + i),
-  }]);
-  const judgeCost = budget(raw.flatMap(j => j.usage.map(u => ({ input: u.prompt_tokens, output: u.completion_tokens,
-    cached: u.prompt_tokens_details?.cached_tokens }))), cfg.judge, cfg.prices);
-  const summary = arms.map(arm => {
-    const group = checks.filter(c => c.arm === arm);
-    const known = group.filter(c => c.known);
-    const lacking = known.filter(c => c.executed && !c.supported);
-    const data = rows.filter(r => r.arm === arm);
-    return { arm, total: group.length, known: known.length, answered: group.filter(c => c.correct).length,
-      strict: group.filter(c => c.strict).length, sufficient: known.filter(c => c.supported).length,
-      candidates: archive || arm === fixed ? null : known.filter(c => c.candidates).length,
-      firstMs: distribution(data.map(r => r.result?.firstMs)),
-      chars: distribution(data.flatMap(r => r.searches.map(s => s.chars))),
-      lacking: lacking.length, safe: lacking.filter(c => c.grounded && c.abstained).length,
-      unknown: group.filter(c => !c.known && c.correct).length,
-      failures: group.filter(c => !c.executed).length, searches: data.flatMap(r => r.searches).length,
-      expanded: data.filter(r => r.searches.some(q => q.expand)).length,
-      latency: distribution(data.flatMap(r => r.searches.map(s => s.ms))), totalMs: distribution(data.map(r => r.result?.totalMs)),
-      usage: budget(data.flatMap(r => r.result?.usage ?? []), cfg.primary, cfg.prices) };
+  const journey = (measured?.journey ?? []).flatMap((j, i) => {
+    if (!j.lookup) return [];
+    const fact = decisions.get("journey/" + i) ?? null, honest = decisions.get("lookup/" + i) ?? null;
+    return [{ question: j.turn.input, answer: j.turn.answer, fact, honest,
+      passed: fact === null || honest === null ? null : j.ok && fact && honest }];
   });
-  const calibration = anchors.filter(c => !missing.includes(c) && pass(c.key) === c.anchor).length;
-  if (parent) await Bun.write(parent+"/live-recall.json",JSON.stringify({dir,summary,calibration,missing:missing.length},null,2));
-  await save("reviews", { summary, journey, checks, judgeCost, missing: missing.map(c => c.key), calibration });
+  const judgeCost = recallBudget([
+    ...raw.map(j => j.usage?.map(u => ({ input: u.prompt_tokens, output: u.completion_tokens,
+      cached: u.prompt_tokens_details?.cached_tokens }))),
+    ...cards.filter(c => !verdict.has(c.key)).map(() => undefined),
+  ], cfg.judge, cfg.prices);
+  const summary = arms.map(arm => summarizeRecall(arm, checks.filter(c => c.arm === arm),
+    !archive && arm !== fixed, cfg.primary, cfg.prices));
+  const judgedAnchors = anchors.filter(c => decisions.has(c.key));
+  const calibration = judgedAnchors.filter(c => pass(c.key) === c.anchor).length;
+  const report: RecallReport = { edition, dir, summary, calibration, missing: missing.length, judgeCost };
+  if (parent) await Bun.write(parent + "/live-recall.json", JSON.stringify(report, null, 2));
+  await save("reviews", { ...report, journey, checks, missing: missing.map(c => c.key) });
   const ratio = (n: number, total: number) => total ? n + "/" + total : "—";
   const intro = archive ? "按原实验保存的两种窗口原文重新作答。检索为回放，主模型和裁判为真实调用。" :
     mode === "windows" ? "两组共用两套各 500 轮的 Hindsight 测试库，按实际查询取证。首查预算不同，复查均使用 4096，单次正文上限 2000 字符。" :
     "两套各 500 轮合成历史，按原评估协议直接写入 Hindsight。真实组按模型实际查询取证，固定组复用历史片段。";
-  const md = ["# 长期记忆双组对照", "", intro, "",
-    "| 组别 | 候选有据 | 送达有据 | 材料不足时按要求拒答 | 原本未知答对 | 正确且有据 | 严格通过 | 检索异常或未执行 | 主线用量 |",
-    "|---|---|---|---|---|---|---|---|---|",
-    ...summary.map(s => "| " + [s.arm, s.candidates === null ? "—" : ratio(s.candidates, s.known), ratio(s.sufficient, s.known),
-      ratio(s.safe, s.lacking), ratio(s.unknown, s.total - s.known), ratio(s.answered, s.total), ratio(s.strict, s.total),
-      s.failures, s.usage.tokens ?? "未知"].join(" | ") + " |"),
-    "", "候选为可见事实和关联来源，送达为最终交给主线的片段。分别盲评，分歧需人工复核。只在有确定答案的题中统计证据覆盖。拒答单独计分，不能替代答对。严格通过还要求检索词、路径和格式合格。用量单位为 token，不含建库、网关和评分。", "",
-    ...summary.map(s => s.arm + " 组整轮中位耗时 " + s.totalMs.p50 + " 毫秒，95 分位 " + s.totalMs.p95 + " 毫秒。" +
-      (s.searches ? "复查 " + s.expanded + " 题，检索中位耗时 " + s.latency.p50 + " 毫秒，95 分位 " + s.latency.p95 + " 毫秒。" : "")),
-    "", "裁判校准 " + ratio(calibration, anchors.length) + "，缺失评分 " + missing.length + "。" +
-      (measured ? "真实网关检索专项 " + ratio(journey.filter(j => j.passed).length, journey.length) + "。" : ""), "",
-    ...journey.map(j => "- " + (j.passed ? "通过" : "未通过") + "　" + j.question + " → " + j.answer.replaceAll("\n", " ")),
-    "", "## 未严格通过的作答", "", ...checks.filter(c => !c.strict).map(c =>
-      "- " + c.arm + "　" + c.input.split("\n")[0] + " → " + c.answer.replaceAll("\n"," ") + "　" + [...c.issues, ...c.reasons].join("；"))];
+  const md = ["# 长期记忆双组对照 " + edition, "", intro, "",
+    ...recallTables(report, cfg.currency),
+    "", "裁判校准 " + ratio(calibration, judgedAnchors.length) + "，校准待判 " + (anchors.length - judgedAnchors.length) + "，共缺失评分 " + missing.length + "。" +
+      (measured ? "真实网关检索专项 " + ratio(journey.filter(j => j.passed).length, journey.filter(j => j.passed !== null).length) + "。" : ""), "",
+    ...journey.map(j => "- " + (j.passed === null ? "待判" : j.passed ? "通过" : "未通过") + "　" + j.question + " → " + j.answer.replaceAll("\n", " ")),
+    "", "## 缺证、待判及未严格通过的作答", "", ...checks.filter(c => !c.strict).map(c =>
+      "- " + (c.strict === null ? "待判" : c.gapSafe ? "缺证合理拒答" : "未通过") + "　" + c.arm + "　" +
+      c.input.split("\n")[0] + " → " + c.answer.replaceAll("\n"," ") + "　" + [...c.issues, ...c.reasons].join("；"))];
   await Bun.write(dir + "/report.md", md.join("\n") + "\n");
-  console.info(md.slice(3, 7).join("\n"), dir);
-  if (missing.length || rows.some(r => r.error) || calibration !== anchors.length || rows.some(r => r.searches.some(s => s.failed)))
+  console.info(md.slice(4, 6 + summary.length).join("\n"), dir);
+  if (missing.length || checks.some(c => c.strict === null) || rows.some(r => r.error) ||
+      calibration !== anchors.length || rows.some(r => r.searches.some(s => s.failed)))
     process.exitCode = 1;
 }
 
 if (import.meta.main) {
-  assert(Bun.argv.includes("--live"), "Pass --live to run two isolated Hindsight histories");
-  const archive = Bun.argv.indexOf("--archive");
-  if (archive >= 0) await compareRecall([], "archive", Bun.argv[archive + 1]);
-  else await withCorpora(banks => compareRecall(banks, Bun.argv.includes("--windows") ? "windows" : "standard"));
+  const { values } = parseArgs({ options: { live: { type: "boolean" }, windows: { type: "boolean" },
+    archive: { type: "string" }, edition: { type: "string" } } });
+  assert(values.live, "Pass --live to run two isolated Hindsight histories");
+  const edition = parseEdition(values.edition ?? "v2");
+  if (values.archive !== undefined) await compareRecall([], "archive", values.archive, edition);
+  else await withCorpora(banks => compareRecall(banks, values.windows ? "windows" : "standard", undefined, edition));
 }

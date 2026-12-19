@@ -9,6 +9,7 @@ import { isNoEvidence, noMemoryReply } from "../memory/evidence";
 type Context = {
   proactive?: { decided(): boolean; onUsage?(input: number, output: number): void };
   instructions: SystemModelMessage[]; messages: ModelMessage[]; tools: ToolSet; skills?: SkillRuntime;
+  onEmptyLookupReply?: () => void;
   onUnverifiedClaim?: (action: "dispatch" | "cancel") => void;
   canTarget?: (id: string, quote?: string) => boolean;
 };
@@ -153,6 +154,7 @@ export async function orchestrate(
   signal.throwIfAborted();
   if (!finished || !complete) throw new Error("Model stream did not finish");
   if (emptyLookup) {
+    context.onEmptyLookupReply?.();
     const last = context.messages.findLast(m => m.role === "user");
     const content = noMemoryReply(typeof last?.content === "string" ? last.content : JSON.stringify(last?.content ?? ""));
     await delta(content);

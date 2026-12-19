@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { appendFile, mkdir } from "node:fs/promises";
+import { parseArgs } from "node:util";
 import { recallOptions, decodeEvidence } from "../src/memory/hindsight/evidence";
 import { renderEvidence } from "../src/memory/recall";
-import { jsonLines } from "./agent-eval/chat";
-import { replays } from "./agent-eval/replay";
+import { jsonLines, parseEdition, suiteFor } from "./agent-eval/chat";
+import { forLiveRecall } from "./agent-eval/replay";
 import { probes } from "./memory-eval/probes";
 import { readWorkerEnv } from "../src/config/env";
 import { createModels } from "../src/llm/provider";
@@ -13,16 +14,30 @@ import { config } from "./agent-eval/regression";
 import { budget, distribution } from "./agent-eval/metrics";
 
 // Replay fixed queries in an isolated HS instance. Answer and grade make paid model calls.
-const [stage, source, dir] = Bun.argv.slice(2);
+const { values, positionals: [stage, source, dir] } = parseArgs({ allowPositionals: true,
+  options: { edition: { type: "string" }, siliconflow: { type: "boolean" } } });
+const edition = parseEdition(values.edition ?? "v2");
+const samples = suiteFor(edition).replays;
+// The captured queries replay actual searches, not the fixed excerpts.
+const replays = edition === "v1" ? samples : samples.map(forLiveRecall);
 assert(/^reports\/recall-[a-z0-9-]+$/.test(source) && /^reports\/rerank-[a-z0-9-]+$/.test(dir));
 type Query = { query: string; history: boolean; expand: boolean };
-type Sample = { arm: string; id: string; searches: Query[] };
+type Sample = Pick<RecordRow, "arm" | "id" | "edition" | "input"> & { searches: Query[] };
+async function recordedQueries() {
+  const rows = (await jsonLines<Sample>(source + "/chat.jsonl")).filter(r => r.arm === "4096");
+  assert.equal(rows.length, replays.length);
+  for (const row of rows) {
+    assert((row.edition ?? "v1") === edition && replays.some(s => s.id === row.id && s.input === row.input),
+      "Rerank requires queries from the selected edition: " + row.id);
+  }
+  return rows;
+}
 type Capture = Query & { ms: number; hybrid?: string; provider: string; candidates: string[]; reranker?: string };
 type Replay = { id: string; searches: Capture[] };
 
 async function record(provider: "tei" | "rrf" | "siliconflow") {
   const file = dir + "/" + provider + ".jsonl";
-  const recorded = (await jsonLines<Sample>(source + "/chat.jsonl")).filter(r => r.arm === "4096");
+  const recorded = await recordedQueries();
   const jobs = replays.map((s, i) => {
     const rows = recorded.filter(r => r.id === s.id);
     assert.equal(rows.length, 1);
@@ -57,8 +72,26 @@ async function record(provider: "tei" | "rrf" | "siliconflow") {
   }
 }
 
-const silicon = Bun.argv.includes("--siliconflow");
+const silicon = values.siliconflow;
 const arms = silicon ? ["C"] : ["A", "B", "C"];
+async function previousAnswers() {
+  const rows = await jsonLines<RecordRow>(dir + "/chat.jsonl");
+  if (rows.length) {
+    const saved = await Bun.file(dir + "/config.json").json();
+    assert.equal(saved.edition ?? "v1", edition, "Cannot mix evaluation editions");
+    assert.equal(saved.source, source);
+    const seen = new Set<string>();
+    for (const row of rows) {
+      const s = replays.find(s => s.id === row.id);
+      const key = row.id + "/" + row.arm;
+      assert(s && (row.edition ?? "v1") === edition && s.input === row.input && s.goal === row.goal &&
+        arms.includes(row.arm) && row.round === arms.indexOf(row.arm) + 1 && !seen.has(key), "Stale or duplicate rerank row " + key);
+      row.edition ??= edition;
+      seen.add(key);
+    }
+  }
+  return rows;
+}
 const captures = async (name: string) => {
   const data = await jsonLines<Replay>(dir + "/" + name + ".jsonl");
   assert.equal(data.length, replays.length);
@@ -72,28 +105,26 @@ const captures = async (name: string) => {
 async function materialByArm() {
   const ranked = await captures(silicon ? "siliconflow" : "tei");
   const keys = (rows: Query[]) => rows.map(({ query, history, expand }) => [query, history, expand]);
-  if (silicon) {
-    const original = (await jsonLines<Sample>(source + "/chat.jsonl")).filter(r => r.arm === "4096");
-    ranked.forEach((rows, i) => {
-      assert(rows.every(hit => hit.reranker === "siliconflow"));
-      const sample = original.find(r => r.id === replays[i].id);
-      assert(sample);
-      assert.deepEqual(keys(rows), keys(sample.searches));
-    });
-    return () => ranked;
-  }
+  const original = await recordedQueries();
+  ranked.forEach((rows, i) => {
+    if (silicon) assert(rows.every(hit => hit.reranker === "siliconflow"));
+    const sample = original.find(r => r.id === replays[i].id);
+    assert(sample);
+    assert.deepEqual(keys(rows), keys(sample.searches));
+  });
+  if (silicon) return () => ranked;
   const baseline = await captures("rrf");
   baseline.forEach((rows, i) => assert.deepEqual(keys(rows), keys(ranked[i])));
   return (arm: string) => arm === "A" ? baseline : ranked;
 }
 
 async function answer() {
-  const env = readWorkerEnv(), cfg = config(false);
+  const env = readWorkerEnv(), cfg = config(false, edition);
   assert.notEqual(cfg.primary, cfg.judge);
   const model = createModels(env).primary;
   const materialFor = await materialByArm();
   const file = dir + "/chat.jsonl";
-  const done = await Bun.file(file).exists() ? await jsonLines<RecordRow>(file) : [];
+  const done = await previousAnswers();
   if (!done.length) await Bun.write(dir + "/config.json", JSON.stringify({ ...cfg, source, recallOptions }, null, 2));
   const jobs = replays.flatMap((s, i) => arms.map((_, n) => ({ s, i, arm: arms[(i + n) % arms.length] })))
     .filter(job => !done.some(r => r.id === job.s.id && r.arm === job.arm));
@@ -117,7 +148,7 @@ async function answer() {
 }
 
 async function grade() {
-  const rows = await jsonLines<RecordRow>(dir + "/chat.jsonl");
+  const rows = await previousAnswers();
   assert.equal(rows.length, replays.length * arms.length);
   assert(rows.every(r => !r.error && r.result));
   const cards = [...anchors, ...chatCards(rows), ...diagnosticCards(rows)];
@@ -132,14 +163,15 @@ async function grade() {
 
 async function report() {
   const cfg = await Bun.file(dir + "/config.json").json();
-  const rows = await jsonLines<RecordRow>(dir + "/chat.jsonl");
+  const rows = await previousAnswers();
   const raw = await jsonLines<Verdict>(dir + "/judgments.jsonl");
   const verdicts = new Map(raw.map(v => [v.key, v]));
   const cards = [...anchors, ...chatCards(rows), ...diagnosticCards(rows)];
   assert.equal(rows.length, arms.length * replays.length);
   for (const card of cards) {
     const j = verdicts.get(card.key);
-    assert(j?.score != null && j.reason && j.model === cfg.judge && j.kind === card.kind, card.key);
+    assert(typeof j?.score === "number" && j.score >= 0 && j.score <= 1 && j.reason?.trim() && j.model === cfg.judge &&
+      (!cfg.judgeProvider || (j.provider ?? "ark") === cfg.judgeProvider) && j.kind === card.kind, card.key);
   }
   const pass = (key: string) => verdicts.get(key)!.score! >= 0.8;
   const calibrated = anchors.filter(c => pass(c.key) === c.anchor).length;
@@ -172,7 +204,7 @@ async function report() {
   });
   const judgeCost = budget(raw.flatMap(j => j.usage.map(u => ({ input: u.prompt_tokens, output: u.completion_tokens,
     cached: u.prompt_tokens_details?.cached_tokens }))), cfg.judge, cfg.prices);
-  await Bun.write(dir + "/reviews.json", JSON.stringify({ calibrated, summary, judgeCost, checks }, null, 2));
+  await Bun.write(dir + "/reviews.json", JSON.stringify({ edition, calibrated, summary, judgeCost, checks }, null, 2));
   console.table(summary.map(s => ({ ...s, usage: s.usage.tokens, generation: s.generation.p50, search: s.search.p50 })));
   assert.equal(calibrated, anchors.length);
 }

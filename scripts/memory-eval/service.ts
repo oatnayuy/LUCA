@@ -2,6 +2,7 @@ import { strict as assert } from "node:assert";
 import { readWorkerEnv } from "../../src/config/env";
 import { hindsightBank } from "../../src/memory/hindsight";
 import type { MemorySession } from "../../src/memory/interface";
+import { saveBankUsage } from "../agent-eval/hs-usage";
 import { history } from "./history";
 
 export type Unit = { id: string; text: string; fact_type: string; document_id: string | null;
@@ -78,7 +79,9 @@ export function trial(id: string, turns = history()) {
   }
   async function remove(scope: MemorySession) {
     assert(scope.userId.startsWith(id));
-    const res = await fetch(base + "/v1/default/banks/" + hindsightBank(id, scope), {
+    const bankURL = base + "/v1/default/banks/" + hindsightBank(id, scope);
+    await saveBankUsage(bankURL, headers);
+    const res = await fetch(bankURL, {
       method: "DELETE", headers, redirect: "error", signal: AbortSignal.timeout(30_000),
     });
     if (!res.ok && res.status !== 404) throw new Error("Bank cleanup HTTP " + res.status);

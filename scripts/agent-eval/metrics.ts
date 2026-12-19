@@ -47,13 +47,14 @@ export function stability(items: { id: string; round: number; passed: boolean }[
     unstable: repeated.filter(id => !successes.includes(id)) };
 }
 
-// Prices are RMB per million non-cached input, cached input and output tokens. Never guess missing usage.
+// All prices share the configured currency, per million uncached input, cached input and output tokens.
 const amount = z.number().nonnegative();
 export const pricesSchema = z.record(z.string(), z.tuple([amount, amount, amount]));
 export type Prices = z.infer<typeof pricesSchema>;
-export function budget(calls: Usage[], model: string, prices: Prices) {
-  const configured = Object.hasOwn(prices, model) ? prices[model] : undefined;
-  const [normal, hit, generated] = configured ?? [1, 0.2, 4];
+export function budget(calls: Usage[], model: string, prices: Prices, examplePrices?: Prices[string]) {
+  const alias = model.startsWith("gpt-") ? model.replace(/-\d{4}-\d{2}-\d{2}$/, "") : model;
+  const configured = Object.hasOwn(prices, model) ? prices[model] : Object.hasOwn(prices, alias) ? prices[alias] : undefined;
+  const rates = configured ?? examplePrices;
   for (const c of calls) {
     for (const value of [c.input, c.output, c.cached]) {
       if (value != null && (!Number.isSafeInteger(value) || value < 0)) throw new Error("Invalid usage");
@@ -64,10 +65,10 @@ export function budget(calls: Usage[], model: string, prices: Prices) {
     ? calls.reduce((total, c) => total + c[field]!, 0) : null;
   const input = sum("input"), output = sum("output"), cached = sum("cached");
   if (input !== null && cached !== null && cached > input) throw new Error("Invalid cached token count");
-  const cost = input !== null && output !== null && cached !== null
-    ? ((input - cached) * normal + cached * hit + output * generated) / 1e6 : null;
+  const cost = rates && input !== null && output !== null && cached !== null
+    ? ((input - cached) * rates[0] + cached * rates[1] + output * rates[2]) / 1e6 : null;
   return { model, count: calls.length, input, output, cached, hitRate: input && cached !== null ? cached / input : null,
-    tokens: input !== null && output !== null ? input + output : null, cost, example: !configured, prices: [normal, hit, generated] };
+    tokens: input !== null && output !== null ? input + output : null, cost, example: !configured, prices: rates ?? null };
 }
 export const reduction = (before: number | null, after: number | null) => before && after !== null ? 1 - after / before : null;
 

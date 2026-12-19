@@ -2,7 +2,7 @@ name: ${LUCA_STACK_ID:-luca}-services
 
 services:
   services-redis:
-    image: redis:7.4-alpine
+    image: redis:8.12-alpine
     restart: unless-stopped
     command: ["redis-server", "--requirepass", "${SERVICES_REDIS_PASSWORD:?required}", "--maxmemory-policy", "noeviction", "--appendonly", "yes"]
     environment:

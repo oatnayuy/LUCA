@@ -84,7 +84,7 @@ test("an unresolved target cannot be retried as another mutation before the next
   expect(next.errors).toEqual([]);
 });
 
-test("a negated outcome stays intact across deltas without authorizing a later success claim", async () => {
+test("chat preserves negative and affirmative clauses without creating actions", async () => {
   const stream = (...parts: string[]) => modelStream(
     { type: "text-start", id: "response" },
     ...parts.map(delta => ({ type: "text-delta" as const, id: "response", delta })),
@@ -94,15 +94,14 @@ test("a negated outcome stays intact across deltas without authorizing a later s
   for (const parts of [
     ["上次没", "有成", "功取消任务。"], ["申请未成功，暂时无法取消原任务。"], ["没能成功提交任务。"],
     ["进度已核实", "，未取消。"], ["已按要求", "不做", "取消。"], ["已确认未", "提交任务。"],
+    ["成", "功取消任务。"], ["上次没有成功，后来已提交新任务。"],
+    ["已确认未取消，但已提交新任务。"], ["已确认未提交，但已取消旧任务。"],
   ]) {
     const row = await run(...parts);
     expect(row.answer).toBe(parts.join(""));
-    expect(row.blockedClaims).toEqual([]);
+    expect(row.submitted).toEqual([]);
+    expect(row.cancelled).toEqual([]);
   }
-  expect((await run("成", "功取消任务。")).blockedClaims).toEqual(["cancel"]);
-  expect((await run("上次没有成功，后来已提交新任务。")).blockedClaims).toEqual(["dispatch"]);
-  expect((await run("已确认未取消，但已提交新任务。")).blockedClaims).toEqual(["dispatch"]);
-  expect((await run("已确认未提交，但已取消旧任务。")).blockedClaims).toEqual(["cancel"]);
 });
 
 test("only the current turn warns about missing references, excluding completed tasks and escaped input", () => {
@@ -136,7 +135,7 @@ test("a replacement quote without an ID cannot silently create a task, but an in
   expect(independent.errors).toEqual([]);
 });
 
-test("a rejected change still permits status reads, and never authorizes a stop claim", async () => {
+test("a rejected change still permits status reads and remains rejected regardless of wording", async () => {
   const scenario = { ...turn(request), target: second, cancelDenied: true, paths: [[cancel, status]] };
   const stop = () => step(cancel, { taskId: second, targetQuote: "录音审核" });
   const model = new MockLanguageModelV4({ doStream: [
@@ -145,7 +144,7 @@ test("a rejected change still permits status reads, and never authorizes a stop 
   const checked = await runTurn(scenario, model);
   expect(checked.results[0]).toContain("not_cancellable");
   expect(checked.results[1]).toContain("running");
-  expect(checked.blockedClaims).toEqual([]);
+  expect(checked.cancelled).toEqual([]);
   expect(checked.answer).toBe("操作未成功，仍在执行。");
   const retry = await runTurn(scenario, new MockLanguageModelV4({ doStream: [
     stop(), step(dispatch, newJob), reply("没能停止，也没有另开任务。"),
@@ -160,17 +159,16 @@ test("a rejected change still permits status reads, and never authorizes a stop 
     { type: "text-end", id: "reply" }, finish(),
   );
   const falseSuccess = await runTurn(scenario, new MockLanguageModelV4({ doStream: [stop(), claim] }));
-  expect(falseSuccess.blockedClaims).toEqual(["cancel"]);
-  expect(falseSuccess.answer).not.toContain("已停止");
-  expect(falseSuccess.answer).toBe("这次没有确认取消成功。");
+  expect(falseSuccess.cancelled).toEqual([]);
+  expect(falseSuccess.results[0]).toContain("not_cancellable");
+  expect(falseSuccess.answer).toBe("录音任务已停止，但还可能在执行。");
   const ordinary = await runTurn(turn("翻译为中文"), new MockLanguageModelV4({ doStream: reply("降雨已停止。") }));
   expect(ordinary.answer).toBe("降雨已停止。");
 });
 
-test("a correction after rejection replaces the whole affected sentence across stream boundaries", async () => {
+test("a rejected cancellation preserves the whole reply across stream boundaries", async () => {
   const scenario = { ...turn(request), target: second, cancelDenied: true, paths: [[cancel]] };
-  const prefix = "没有通过。";
-  const line = prefix + "我可以确认任务已停止。";
+  const line = "没有通过。我可以确认任务已停止。";
   for (let offset = 1; offset < line.length; offset++) {
     const response = modelStream(
       { type: "text-start", id: "reply" },
@@ -181,8 +179,8 @@ test("a correction after rejection replaces the whole affected sentence across s
     const row = await runTurn(scenario, new MockLanguageModelV4({ doStream: [
       step(cancel, { taskId: second, targetQuote: "录音审核" }), response,
     ] }));
-    expect(row.answer).toBe(prefix + "这次没有确认取消成功。");
-    expect(row.blockedClaims).toEqual(["cancel"]);
+    expect(row.answer).toBe(line);
+    expect(row.results[0]).toContain("not_cancellable");
     expect(row.cancelled).toEqual([]);
   }
 });

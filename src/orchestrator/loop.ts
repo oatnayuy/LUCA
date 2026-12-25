@@ -4,14 +4,12 @@ import type { NewMessage } from "../db/schema";
 import { chatLimits, runBudget } from "../skills/budget";
 import type { SkillRuntime } from "../skills/runtime";
 import { originalUserText } from "../context/untrusted";
-import { taskReceipts } from "./receipts";
 import { isNoEvidence, noMemoryReply } from "../memory/evidence";
 
 type Context = {
   proactive?: { decided(): boolean; onUsage?(input: number, output: number): void };
   instructions: SystemModelMessage[]; messages: ModelMessage[]; tools: ToolSet; skills?: SkillRuntime;
   onEmptyLookupReply?: () => void;
-  onUnverifiedClaim?: (action: "dispatch" | "cancel") => void;
   canTarget?: (id: string, quote?: string) => boolean;
 };
 
@@ -95,7 +93,6 @@ export async function orchestrate(
     instructions: context.instructions,
     messages: context.messages,
     tools,
-    experimental_transform: context.proactive ? undefined : taskReceipts(context.onUnverifiedClaim),
     abortSignal: signal,
     stopWhen: [stepCountIs(chatLimits.steps), ({ steps }) => {
       if (context.proactive) return context.proactive.decided();

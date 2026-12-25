@@ -16,7 +16,7 @@ const count = (text: string, field = "characters") => ({
 });
 
 async function turn(request: string, jobs: object[], parts = ["已提交。"], batch = false, proactive = false) {
-  const accepted: string[] = [], deltas: string[] = [], blocked: string[] = [];
+  const accepted: string[] = [], deltas: string[] = [];
   const submit = tool({
     inputSchema: z.object({ title: z.string(), taskType: z.string(), payload: z.record(z.string(), z.json()) }),
     execute({ taskType, payload, title }) {
@@ -35,7 +35,7 @@ async function turn(request: string, jobs: object[], parts = ["已提交。"], b
   ] });
   const rows = await orchestrate(model, {
     proactive: proactive ? { decided: () => false } : undefined,
-    instructions: [], tools: { [dispatch]: submit }, onUnverifiedClaim: action => blocked.push(action),
+    instructions: [], tools: { [dispatch]: submit },
     messages: [
       { role: "user", content: formatUserMessage("上轮「old」", new Date(), []) },
       { role: "assistant", content: "继续。" },
@@ -43,19 +43,20 @@ async function turn(request: string, jobs: object[], parts = ["已提交。"], b
     ],
   }, "test", new AbortController().signal, async text => { deltas.push(text); });
   const answer = deltas.join("");
+  expect(deltas).toEqual(parts);
   expect(rows.at(-1)?.content).toBe(answer);
-  return { answer, accepted, blocked, results: rows.filter(row => row.role === "tool").map(row => row.content) };
+  return { answer, accepted, results: rows.filter(row => row.role === "tool").map(row => row.content) };
 }
 
 for (const reverse of [false, true]) {
-  test("mixed receipts cannot confirm both jobs, rejected " + (reverse ? "first" : "last"), async () => {
+  test("mixed receipts stay distinct from the model reply, rejected " + (reverse ? "first" : "last"), async () => {
     const jobs = [count(first), count(second, "invalid")];
     if (reverse) jobs.reverse();
     const result = await turn(both, jobs, ["两个任务都", "已提", "交到后台。"]);
     expect(result.accepted).toEqual([first]);
     expect(result.results[reverse ? 0 : 1]).toContain("invalid_task");
-    expect(result.answer).toBe("已确认提交 1 次，另有 1 次未确认。");
-    expect(result.blocked).toEqual(["dispatch"]);
+    expect(result.answer).toBe("两个任务都已提交到后台。");
+    expect(JSON.parse(result.results[reverse ? 1 : 0]!).value.status).toBe("pending");
   });
 }
 
@@ -63,27 +64,31 @@ test("a batched exception cannot borrow the other call's receipt", async () => {
   const result = await turn(both, [count(first), { ...count(second), title: "throw" }],
     ["Both jobs ", "were submitted."], true);
   expect(result.accepted).toEqual([first]);
-  expect(result.answer).toBe("Submission confirmed for 1 of 2 attempts.");
+  expect(result.results.map(r => JSON.parse(r!).type)).toEqual(["json", "error-text"]);
+  expect(result.answer).toBe("Both jobs were submitted.");
 });
 
-test("a rejected submission does not leak the prefix of a split success claim", async () => {
+test("a rejected submission preserves split replies without creating a task", async () => {
   const result = await turn(both, [count(first, "invalid")], ["两个任务", "都已提交到后台。"]);
-  expect(result.answer).toBe("这次没有确认提交成功。");
+  expect(result.accepted).toEqual([]);
+  expect(result.results[0]).toContain("invalid_task");
+  expect(result.answer).toBe("两个任务都已提交到后台。");
   const negative = await turn(both, [count(first, "invalid")], ["两个任务都未提交。"]);
+  expect(negative.accepted).toEqual([]);
   expect(negative.answer).toBe("两个任务都未提交。");
 });
 
 test("a mixed receipt leaves unrelated sentences intact", async () => {
   const result = await turn(both, [count(first), count(second, "invalid")],
     ["明天周五。两单都成", "功了。请补充第二份资料。"]);
-  expect(result.answer).toBe("明天周五。已确认提交 1 次，另有 1 次未确认。请补充第二份资料。");
+  expect(result.answer).toBe("明天周五。两单都成功了。请补充第二份资料。");
 });
 
 test("two independent submissions retain their original reply and exact input", async () => {
   const result = await turn(both, [count(first), count(second)], ["两个任务都已提交到后台。"]);
   expect(result.accepted).toEqual([first, second]);
   expect(result.answer).toBe("两个任务都已提交到后台。");
-  expect(result.blocked).toEqual([]);
+  expect(result.results.map(r => JSON.parse(r!).value.status)).toEqual(["pending", "pending"]);
 });
 
 for (const [label, copy] of [
@@ -94,7 +99,7 @@ for (const [label, copy] of [
     const result = await turn(both, [count(copy)]);
     expect(result.accepted).toEqual([]);
     expect(result.results[0]).toContain("material_mismatch");
-    expect(result.answer).not.toContain("已提交");
+    expect(result.answer).toBe("已提交。");
   });
 }
 
@@ -169,8 +174,7 @@ for (const [label, request] of [
       expect(result.accepted).toEqual([]);
       expect(result.results.map(r => JSON.parse(r!).value)).toMatchObject([{ status }]);
       expect(JSON.parse(result.results[0]!).value.taskId).toBeUndefined();
-      expect(result.answer).toBe("这次没有确认提交成功。");
-      expect(result.blocked).toEqual(["dispatch"]);
+      expect(result.answer).toBe("已提交。");
     }
   });
 }
@@ -186,8 +190,7 @@ for (const [label, request] of [
     expect(receipts).toMatchObject([{ status: "material_mismatch" }, { status: "pending" }]);
     expect(receipts[0].taskId).toBeUndefined();
     expect(receipts[1].taskId).toBeString();
-    expect(result.answer).toBe("已确认提交 1 次，另有 1 次未确认。");
-    expect(result.blocked).toEqual(["dispatch"]);
+    expect(result.answer).toBe("两单都已提交到后台。");
   });
 }
 
@@ -199,5 +202,5 @@ test("independent originals and nested source boundaries", async () => {
     ["三个任务都已提交到后台。"]);
   expect(nested.accepted).toEqual(["乙稿", outer]);
   expect(nested.results.map(r => JSON.parse(r!).value.status)).toEqual(["material_mismatch", "pending", "pending"]);
-  expect(nested.answer).toBe("已确认提交 2 次，另有 1 次未确认。");
+  expect(nested.answer).toBe("三个任务都已提交到后台。");
 });

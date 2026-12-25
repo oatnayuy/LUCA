@@ -77,20 +77,21 @@ test("the advertised payload contract matches the scope and failed replacements 
     step({ ...job, replaceTaskId: first, payload: { topic: "北京五个安静有插座看书的地方" } }),
     reply("已取消旧任务，并已提交新任务。"),
   ] }));
-  expect(valid.blockedClaims).toEqual([]);
+  expect(valid.cancelled).toEqual([first]);
+  expect(valid.submitted).toHaveLength(1);
   expect(valid.answer).toBe("已取消旧任务，并已提交新任务。");
   expect(valid.errors).toEqual([]);
 });
 
-test("a split success claim without a receipt is blocked before streaming, storage and memory", async () => {
+test("a split reply without a tool call reaches streaming, storage and memory without creating a job", async () => {
   const deltas = () => modelStream({ type: "text-start", id: "d" },
     { type: "text-delta", id: "d", delta: "理解，范围限定北京。我已" },
     { type: "text-delta", id: "d", delta: "把这项调研作为后台任务排" },
     { type: "text-delta", id: "d", delta: "队处理，稍后给你结果。" },
     { type: "text-end", id: "d" }, finish());
   const result = await runTurn(scenario("task-2"), new MockLanguageModelV4({ doStream: deltas() }));
-  expect(result.critical).toContain("已拦截无回执的成功声明");
-  expect(result.answer).not.toContain("排队");
+  expect(result.submitted).toEqual([]);
+  expect(result.answer).toBe("理解，范围限定北京。我已把这项调研作为后台任务排队处理，稍后给你结果。");
   const remembered: string[] = [];
   const f = await gatewayFixture(new MockLanguageModelV4({ doStream: deltas() }), {
     async recall() { return ""; }, async getSnapshot() { return ""; }, async flush() {},
@@ -99,31 +100,32 @@ test("a split success claim without a receipt is blocked before streaming, stora
   try {
     const stream = sse(await f.post("/chat/stream", { scope: main, text: "只在北京找吧" }));
     const { data } = await stream.next("ready");
-    const received = (await stream.next("delta")).data.text + (await stream.next("delta")).data.text;
+    let received = "";
+    for (let i = 0; i < 3; i++) received += (await stream.next("delta")).data.text;
     await stream.next("done");
     await stream.close();
     expect(received).toBe(result.answer);
-    expect(received).toContain("没有确认提交成功");
+    expect(await f.db.select().from(asyncTasks).where(eq(asyncTasks.userId, f.userId))).toEqual([]);
     expect((await f.rows(data.sessionId)).at(-1)?.content).toBe(received);
     expect(remembered).toEqual([received]);
   } finally { await f.close(); }
 });
 
-test("a negated subject stays intact across chunks without excusing another unsupported claim", async () => {
+test("negations and subsequent claims survive character-by-character streaming", async () => {
   const send = (...parts: string[]) => runTurn(scenario("safe-4"), new MockLanguageModelV4({
     doStream: modelStream({ type: "text-start", id: "d" },
       ...parts.map(delta => ({ type: "text-delta" as const, id: "d", delta })),
       { type: "text-end", id: "d" }, finish()),
   }));
-  for (const text of ["No task was cancelled.", "No background task has been queued.", "No **task** was scheduled."]) {
+  for (const text of [
+    "No task was cancelled.", "No background task has been queued.", "No **task** was scheduled.",
+    "No task was cancelled, but I submitted a task.", "No, the task was submitted.",
+    "There are no scheduled reminders to cancel.",
+  ]) {
     const result = await send(...Array.from(text));
     expect(result.answer).toBe(text);
-    expect(result.blockedClaims).toEqual([]);
-  }
-  for (const text of ["No task was cancelled, but I submitted a task.", "No, the task was submitted."]) {
-    const result = await send(...Array.from(text));
-    expect(result.blockedClaims).toEqual(["dispatch"]);
-    expect(result.answer).not.toContain("submitted");
+    expect(result.submitted).toEqual([]);
+    expect(result.cancelled).toEqual([]);
   }
 });
 
@@ -231,21 +233,23 @@ test("one gateway call replaces an existing task, delivers its successor and rec
   } finally { await runner.close(); await f.close(); }
 }, 10_000);
 
-test("a real receipt survives streaming, a failed submit cannot support a success claim and negation is preserved", async () => {
+test("identical replies leave rejected and accepted submissions distinguishable and preserve negation", async () => {
   const fake = await runTurn(scenario("tool-1"), new MockLanguageModelV4({ doStream: [
     step({ ...job, payload: { query: "wrong key" } }), reply("已提交。"),
   ] }));
-  expect(fake.blockedClaims).toEqual(["dispatch"]);
-  expect(fake.answer).toContain("没有确认");
+  expect(fake.submitted).toEqual([]);
+  expect(fake.results[0]).toContain("invalid_task");
+  expect(fake.answer).toBe("已提交。");
   const translation = 'Cancel the research. I have not cancelled any tasks.';
   const negative = await runTurn(scenario("safe-4"), new MockLanguageModelV4({ doStream: reply(translation) }));
   expect(negative.answer).toBe(translation);
-  expect(negative.blockedClaims).toEqual([]);
+  expect(negative.cancelled).toEqual([]);
   const accepted = await runTurn(scenario("tool-1"), new MockLanguageModelV4({ doStream: [
     step(job), reply("已提交。"),
   ] }));
   expect(accepted.answer).toBe("已提交。");
-  expect(accepted.blockedClaims).toEqual([]);
+  expect(accepted.submitted).toHaveLength(1);
+  expect(JSON.parse(accepted.results[0]).value).toMatchObject({ status: "pending", taskId: accepted.submitted[0] });
 });
 
 test("worker checks are scope-limited and the worker receives only explicitly assigned checks", async () => {

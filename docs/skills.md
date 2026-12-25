@@ -58,7 +58,7 @@ The last model step is reserved for the answer. A run can activate up to three s
 
 Use `cancel_async_task` to stop a task. To replace a task, call `dispatch_async_task` once with `replaceTaskId` and the complete replacement. When multiple tasks are active, `targetQuote` must appear in the current request and uniquely identify the old task by title. Ask for clarification if the target is ambiguous.
 
-The [control tools](../src/orchestrator/controlTools.ts) commit the previous task's cancellation, its notification, and the new task together. A successful dispatch returns `pending` and a new `taskId`. A replacement also returns `replacedTaskId`. The gateway checks common English and Chinese claims of dispatch or cancellation against the tool response. Clients can track completion through [task notifications](runtime.md#task-delivery).
+The [control tools](../src/orchestrator/controlTools.ts) commit the previous task's cancellation, its notification, and the new task together. A successful dispatch returns `pending` and a new `taskId`. A replacement also returns `replacedTaskId`. The gateway streams the model’s wording unchanged even if it contradicts a tool result. Use task records to verify dispatch and cancellation. Clients can track completion through [task notifications](runtime.md#task-delivery).
 
 ## Adding a skill or handler
 

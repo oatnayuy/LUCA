@@ -23,6 +23,7 @@ const optionalSecret = z.preprocess((value) => value === "" ? undefined : value,
 
 const listener = z.object({
   PORT: integer(1, 65535).default(3000),
+  SIDE_STYLE_REFRESH: z.enum(["frozen", "turn"]).optional(),
   HOST: z.string().min(1).default("127.0.0.1"),
   AUTH_SECRET: z.string().min(32),
 });

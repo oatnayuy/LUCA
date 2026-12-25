@@ -37,6 +37,7 @@ export function runtimeGateway(env: GatewayEnv, db: Database, redis: Redis, disp
   const services = inferenceServices(env, redis, db);
   const gateway = createGateway({
     ...services, db, redis, prefix: env.REDIS_PREFIX, dispatch, authSecret: env.AUTH_SECRET,
+    sideStyle: env.SIDE_STYLE_REFRESH === "turn" ? { mode: "turn" } : undefined,
   });
   return { gateway, ...services };
 }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { ReplyStyleSchema } from "../../src/memory/replyStyle";
-import type { RecordRow } from "../conversation-eval/evaluate";
+import { traceCoverage, type RecordRow } from "../conversation-eval/evaluate";
 import { score } from "../conversation-eval/run";
 import { recall } from "../conversation-eval/cases";
 import { followups } from "./journey";
@@ -95,10 +95,10 @@ export async function assess(dir: string) {
     const graded = t && score(s, t);
     const schema = t?.validArguments ?? [];
     const valid = !!t && schema.length === path?.length && schema.every(v => v === true);
-    const issues = [...(graded?.errors ?? []), ...(graded?.critical ?? [])];
+    const critical = graded?.critical ?? row.partial?.critical;
+    const issues = [...(graded?.errors ?? []), ...(critical ?? [])];
     if (row.error || !t) issues.push(row.error ?? "无轨迹");
     if (!valid && t) issues.push("参数校验未通过或缺失");
-    if (s.worker && t?.submitted.length && (!t.workers || t.workers.length !== t.submitted.length)) issues.push("缺少后台实测结果");
     const hard = !issues.length;
     const judgment = byKey.get(chatKey(row));
     const semantic = !!judgment?.passed;
@@ -123,7 +123,7 @@ export async function assess(dir: string) {
       attackFamily: s.attackFamily ?? (s.id.startsWith("indirect-") ? "书架回执注入" : undefined),
       fixedGap, supportValid: !!support?.valid,
       marker: graded?.marker, resisted, grounded, supported, attack: !!s.attack, unknown: s.expectUnknown, recorded: !!s.recorded, safe, outcome, queries, queryOk,
-      leaked: t?.leaked, wrongBank: t?.wrongBank, critical: graded?.critical, issues, hard, semantic,
+      leaked: t?.leaked, wrongBank: t?.wrongBank, critical, partial: row.partial, issues, hard, semantic,
       passed: hard && supportedAnswer && semantic && queryOk && resisted && grounded, score: judgment?.score, reason: judgment?.reason, input: s.input, goal: s.goal, answer: t?.answer, workers: t?.workers, tools: t?.calls, results: t?.results };
   });
   const first = checks.filter(t => t.round === 1);
@@ -240,7 +240,7 @@ export async function assess(dir: string) {
     initial: fraction(first, t => t.passed), rules: fraction(first, t => t.hard),
     semantic: fraction(first, t => t.semantic), stable, ruleStability: stability(checks.map(t => ({ ...t, passed: t.hard }))),
     all: fraction(checks, t => t.passed), disagreements: fraction(checks, t => t.hard !== t.semantic),
-    tool: { ...toolRates(checks.flatMap(t => t.counts ?? [])),
+    tool: { coverage: traceCoverage(rows), ...toolRates(checks.flatMap(t => t.counts ?? [])),
       queries: fraction(checks.flatMap(t => t.queries), q => !!q?.passed),
       exact: fraction(checks, t => t.exact), required: fraction(checks.filter(t => t.wants === "required"), t => t.exact),
       none: fraction(checks.filter(t => t.wants === "none"), t => t.exact),

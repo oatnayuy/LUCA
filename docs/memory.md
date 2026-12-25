@@ -8,7 +8,11 @@ Each user has one main memory bank. Each side session has its own bank. The serv
 
 A side session can inherit three [reply preferences](../src/memory/replyStyle.ts) from the main conversation through its initial snapshot. These fields contain enumerated values for tone, level of detail, and formatting. Topic titles and free text stay in the originating bank. Only a successful main memory batch can update the shared preferences. Omitted fields retain their values, and explicit withdrawals reset them to `unspecified`.
 
-Existing banks and queued batches retain their identifiers across upgrades. LUCA no longer reads legacy profile keys. New side sessions receive an empty snapshot until the main conversation publishes preferences. Existing sessions retain their snapshot until context compaction refreshes it.
+Existing banks and queued batches retain their identifiers across upgrades. LUCA no longer reads legacy profile keys. New side sessions receive an empty snapshot until the main conversation publishes preferences. By default, existing sessions retain their snapshot until context compaction refreshes it.
+
+Set `SIDE_STYLE_REFRESH=turn` on all gateways to read the published reply style once per Side generation. This replaces the shared defaults in that turn's prompt only. An empty, invalid, failed or timed-out read (250 ms) supplies no shared style. Only changes already published when the gateway reads the style are visible. Compaction still takes its own snapshot. Switching back to `frozen` or unsetting the option can restore a previous snapshot until compaction.
+
+When embedding `createGateway`, pass `sideStyle: { mode: "turn", local }` to provide explicit room settings. The synchronous callback receives the server session ID, user ID and scope type. Return a validated style change for that room or `undefined`. Use `null` to inherit a field and `unspecified` to suppress it. No local settings are inferred or persisted by this option. Explicit conversational instructions retain priority in the prompt.
 
 ## How a turn becomes a memory
 

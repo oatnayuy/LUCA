@@ -10,8 +10,11 @@ import type { NewMessage, Session } from "../db/schema";
 import { untilAborted } from "../llm/abort";
 import { routeStream } from "../llm/provider";
 import type { ModelV4 } from "../llm/provider";
+import { estimateTokens } from "../llm/tokens";
 import type { TraceParent } from "../llm/telemetry";
-import type { MemoryProvider } from "../memory/interface";
+import type { MemoryProvider, MemorySession } from "../memory/interface";
+import { mergeReplyStyle, readReplyStyle } from "../memory/replyStyle";
+import type { StyleChange } from "../memory/replyStyle";
 import { discoverable } from "../proactive/discovery";
 import { scheduleTools } from "../proactive/schedule";
 import type { ProactiveConfig } from "../proactive/config";
@@ -40,13 +43,37 @@ export function createGenerator(options: {
   dispatch: TaskDispatch;
   guardrails: Guardrails;
   allowPing?: boolean;
+  sideStyle?: { mode: "turn"; local?: (room: MemorySession) => StyleChange | undefined };
   proactive?: ProactiveConfig;
   onTiming?(timing: TurnTiming): void;
 }) {
   const { db, memory } = options;
   const bootstraps = new Map<string, Promise<string | undefined>>();
 
+  const refreshSide = (session: Session) => options.sideStyle?.mode === "turn" && session.scopeType === "side";
+
+  async function turnStyle({ id, userId, scopeType }: Session, signal: AbortSignal) {
+    let shared = "";
+    try {
+      const raw = await untilAborted(memory.getSnapshot(userId, "side", { throwOnError: true }),
+        AbortSignal.any([signal, AbortSignal.timeout(250)]));
+      shared = readReplyStyle(raw);
+    } catch {
+      signal.throwIfAborted();
+      // An unavailable store may hide a withdrawal. Never resurrect the frozen value.
+    }
+    try {
+      const local = options.sideStyle?.local?.({ id, userId, scopeType });
+      return local ? readReplyStyle(mergeReplyStyle(shared, [local]) ?? shared) : shared;
+    } catch {
+      // A broken local override must not promote shared defaults over room settings.
+      console.warn("side_style_unavailable");
+      return "";
+    }
+  }
+
   function warmSnapshot(session: Session) {
+    if (refreshSide(session)) return;
     if (session.frozenMemorySnapshot !== null) return;
     let snapshot = bootstraps.get(session.id);
     if (!snapshot) {
@@ -159,7 +186,20 @@ export function createGenerator(options: {
         ...(options.proactive && scheduleTools(db, options.prefix, options.proactive, session, job.id, job.text, guarded)),
       };
       const assemblyStart = performance.now();
-      let context = await assemble(db, session, tools, options.dispatch.types);
+      // Resolve once per generation, outside the row lock. Keep the persisted snapshot
+      // intact for compaction's compare-and-set and for gateways using frozen mode.
+      const style = refreshSide(session) ? await turnStyle(session, job.signal) : undefined;
+      const buildContext = async (current: Session) => {
+        const view = style === undefined ? current : { ...current, frozenMemorySnapshot: style };
+        const context = await assemble(db, view, tools, options.dispatch.types);
+        if (style) {
+          const rule = " Treat reply style as defaults only. Explicit instructions in this room take precedence.";
+          context.instructions[0].content += rule;
+          context.estimatedTokens += estimateTokens(rule);
+        }
+        return context;
+      };
+      let context = await buildContext(session);
       const prior = context.rows.at(-2);
       // A proactive message can be the first or an additional assistant message.
       // Pass it only as context for interpreting the next user's own words.
@@ -185,7 +225,7 @@ export function createGenerator(options: {
           console.error("compaction_failed", { ...metadata, error: error instanceof Error ? error.name : "unknown" });
         }
         compacted = session !== current;
-        if (compacted) context = await assemble(db, session, tools, options.dispatch.types);
+        if (compacted) context = await buildContext(session);
         estimatedTokens = context.estimatedTokens;
       }
 

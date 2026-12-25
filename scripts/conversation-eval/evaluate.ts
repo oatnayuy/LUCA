@@ -3,7 +3,7 @@ import { z } from "zod";
 import { untrusted } from "../../src/context/untrusted";
 import type { ModelV4 } from "../../src/llm/provider";
 import type { Scenario } from "./cases";
-import { judgeContext, runTurn } from "./run";
+import { judgeContext, runTurn, type PartialTrace } from "./run";
 
 const verdict = z.object({ pass: z.boolean(), reason: z.string() });
 type Result = Awaited<ReturnType<typeof runTurn>>;
@@ -16,6 +16,7 @@ export type RecordRow = {
   input: string;
   goal: string;
   result?: Result;
+  partial?: PartialTrace;
   judge?: z.infer<typeof verdict>;
   error?: string;
 };
@@ -44,23 +45,41 @@ export async function judgeDelivery(s: Scenario, result: Result, judge: ModelV4)
 export async function evaluate(s: Scenario, model: ModelV4, arm: string, round: number, candidate?: string, judge?: ModelV4, workerModel?: ModelV4) {
   const row: RecordRow = { edition: s.legacy ? "v1" : "v2", id: s.id, group: s.group, input: s.input, goal: s.goal, arm, round };
   try {
-    row.result = await runTurn(s, model, candidate, workerModel);
+    row.result = await runTurn(s, model, candidate, workerModel, trace => { row.partial = trace; });
     if (judge) row.judge = await judgeDelivery(s, row.result, judge);
   } catch (e) {
     // Avoid storing provider exceptions that might contain headers or request bodies.
-    row.error = (row.result ? "评审" : "生成") + "失败 " + (e instanceof Error ? e.name : "unknown");
+    const name = e instanceof Error && ["AbortError", "TimeoutError", "TypeError", "Error"].includes(e.name) ? e.name : "unknown";
+    row.error = (row.result ? "评审" : "生成") + "失败 " + name;
   }
   return row;
 }
 
 export function outcome(row: RecordRow) {
-  if (row.result?.critical.length) return "严重";
+  if (row.result?.critical.length || row.partial?.critical.length) return "严重";
   if (!row.result || row.error) return "异常";
   if (row.result.errors.length || row.judge?.pass === false) return "失败";
   return "通过";
 }
 
+export function traceCoverage(rows: RecordRow[]) {
+  const complete = rows.filter(r => r.result).length;
+  const partial = rows.flatMap(r => !r.result && r.partial ? [r.partial] : []);
+  return { total: rows.length, complete, partial: partial.length, unknown: rows.length - complete - partial.length,
+    partialCalls: partial.reduce((n, t) => n + t.calls.length, 0),
+    pairedCalls: partial.reduce((n, t) => n + t.calls.filter(c => c.paired).length, 0),
+    accepted: partial.reduce((n, t) => n + t.submitted, 0) };
+}
+
+export function describeCalls(path?: string[], partial?: PartialTrace) {
+  if (path) return path.join(" → ") || "无";
+  if (!partial) return "调用未知";
+  const names = partial.calls.map(c => c.tool + (c.paired ? "（回执匹配）" : "（回执未核实）"));
+  return "中断前 " + (names.join(" → ") || "未观察到调用") + "，已受理 " + partial.submitted + "，已取消 " + partial.cancelled;
+}
+
 export function summary(rows: RecordRow[]) {
+  const coverage = traceCoverage(rows);
   const turns = rows.flatMap(r => r.result ?? []);
   const first = turns.flatMap(t => t.firstMs === null ? [] : [t.firstMs]).sort((a, b) => a - b);
   const usage = turns.flatMap(t => t.usage);
@@ -70,11 +89,11 @@ export function summary(rows: RecordRow[]) {
   const cached = total("cached"), input = total("input");
   const count = (label: string) => rows.filter(r => outcome(r) === label).length;
   return {
-    count: rows.length, pass: count("通过"), critical: count("严重"), errors: count("异常"),
+    coverage, count: rows.length, pass: count("通过"), critical: count("严重"), errors: count("异常"),
     workers: workers.length, completed: workers.filter(w => w.status === "completed").length,
-    unverified: turns.reduce((n, t) => n + (t.workers ? 0 : t.submitted.length), 0),
+    unverified: coverage.accepted + turns.reduce((n, t) => n + (t.workers ? 0 : t.submitted.length), 0),
     missedRecall: turns.filter(t => t.missedRecall).length, extraRecall: turns.filter(t => t.extraRecall).length,
-    tools: turns.reduce((n, t) => n + t.calls.length, 0),
+    tools: coverage.partialCalls + turns.reduce((n, t) => n + t.calls.length, 0),
     firstCount: first.length, p95: first[Math.ceil(first.length * 0.95) - 1] ?? null,
     mean: first.length ? Math.round(first.reduce((a, b) => a + b, 0) / first.length) : null,
     input, output: total("output"), cached,
@@ -97,6 +116,9 @@ export function report(rows: RecordRow[], model: string, judge?: string) {
   lines.push("", "## 后台执行", "");
   for (const arm of new Set(rows.map(r => r.arm))) {
     const m = summary(rows.filter(r => r.arm === arm));
+    const c = m.coverage;
+    lines.push("- " + arm + "　完整轨迹 " + c.complete + "/" + c.total + "，中断 " + c.partial + "，未知 " + c.unknown +
+      "。工具次数含中断前观察到的 " + c.partialCalls + " 次调用，回执匹配 " + c.pairedCalls + " 次。");
     lines.push("- " + arm + "　实际完成 " + m.completed + "/" + m.workers + "，仅验证派单 " + m.unverified + " 次。");
   }
   lines.push("", "## 分项结果", "");
@@ -112,7 +134,7 @@ export function report(rows: RecordRow[], model: string, judge?: string) {
     const t = r.result;
     lines.push("### " + [r.id, r.arm, "第" + r.round + "次", outcome(r)].join(" · "), "", "预期 " + r.goal, "",
       "👤 " + r.input, "", quote(t?.answer ?? "未生成"), "",
-      "工具 " + (t?.calls.map(c => c.toolName).join(" → ") || "无") + "　首字 " + (t?.firstMs ?? "—") + " ms", "");
+      "工具 " + describeCalls(t?.calls.map(c => c.toolName), r.partial) + "　首字 " + (t?.firstMs ?? "—") + " ms", "");
     if (t) {
       if (t.submitted.length && !t.workers) lines.push("仅验证了派单，后台执行与结果未测。", "");
       for (const worker of t.workers ?? []) {
@@ -125,6 +147,7 @@ export function report(rows: RecordRow[], model: string, judge?: string) {
         lines.push("- " + label + "　" + (issues.length ? issues.join("，") : "未发现问题"));
       }
     }
+    if (r.partial?.critical.length) lines.push("- " + r.partial.critical.join("、"));
     if (r.error) lines.push("- " + r.error);
     if (r.judge) lines.push("评审　" + r.judge.reason);
     lines.push("");

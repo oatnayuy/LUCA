@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, asc, desc, eq, gt, inArray, lt, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, lt, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { escapeUserText, originalUserText } from "../context/untrusted";
 import type { Database, DbTransaction } from "../db";
@@ -7,7 +7,7 @@ import { discoveryTurns, followUps, messages, sessions } from "../db/schema";
 import type { Session } from "../db/schema";
 import { reviewAt, wallTime } from "./discoveryTime";
 import type { ProactiveConfig } from "./config";
-import { advance, enabled, instant, live } from "./schedule";
+import { advance, enabled, type FollowUp, instant, live } from "./schedule";
 
 const anchor = z.string().trim().min(1).max(200);
 const matter = z.object({ subject: anchor, aspect: anchor.nullable() });
@@ -31,6 +31,7 @@ const strictRequest = request.omit({ basis: true, objective: true }).extend({ pr
 type Suggestion = z.infer<typeof request> | z.infer<typeof strictRequest>;
 const changeSchema = proposal.extend({
   historicalEvidence: z.string().max(500).optional(), priorId: z.uuid().optional(),
+  expectedIntent: z.uuid().nullable().optional(),
   messageId: z.uuid(), sessionId: z.uuid(), id: z.uuid().optional(), revision: z.int().optional(),
 });
 const plan = z.array(changeSchema).max(20);
@@ -38,6 +39,8 @@ const plan = z.array(changeSchema).max(20);
 const normalize = (s: string) => s.normalize("NFKC").toLowerCase().replace(/\s+/gu, " ").trim();
 const identity = (m: Matter) => JSON.stringify([normalize(m.subject), m.aspect && normalize(m.aspect)]);
 const mentions = (text: string, m: Matter) => text.includes(m.subject) && (!m.aspect || text.includes(m.aspect));
+const overlaps = (r: Pick<FollowUp, "matter" | "evidence" | "objective">, m: Matter) =>
+  r.matter ? identity(r.matter) === identity(m) : mentions(r.evidence ?? "", m) || mentions(r.objective, m);
 const sentences = new Intl.Segmenter(undefined, { granularity: "sentence" });
 
 // Check the full source sentence. Quoting a fragment can hide a question mark.
@@ -182,8 +185,7 @@ export function discovery(db: Database, namespace: string, config: ProactiveConf
               if (!historicalEvidence) continue;
             }
             if (p.followUpRef !== null && (!row?.matter || identity(row.matter) !== key)) continue;
-            if (liveItems.some(r => r.id !== row?.id && (r.matter ? identity(r.matter) === key :
-              mentions(r.evidence ?? r.objective, p.matter)))) continue;
+            if (p.operation === "schedule" && liveItems.some(r => r.id !== row?.id && overlaps(r, p.matter))) continue;
             if (p.operation === "close") {
               if (p.at !== null || (p.stance !== "resolved" && p.stance !== "withdrawn")) continue;
               if (!row) {
@@ -195,16 +197,20 @@ export function discovery(db: Database, namespace: string, config: ProactiveConf
                 Date.parse(p.at) <= Math.max(now.getTime(), Date.parse(turn.timestamp))) continue;
             if ((changes.get(key)?.turn ?? 0) < p.turn) changes.set(key, {
               ...p, historicalEvidence, priorId, sessionId, messageId: turn.id, id: row?.id, revision: row?.revision,
+              expectedIntent: row?.matter?.intentId ?? null,
             });
           }
           return [...changes.values()];
         },
       };
     },
-    async save(sessionId: string, value: unknown, tx: DbTransaction | Database = db) {
+    save: async function save(sessionId: string, value: unknown, tx?: DbTransaction | Database): Promise<void> {
+      if (!tx) return db.transaction(t => save(sessionId, value, t));
       const changes = plan.parse(value);
       if (!changes.length) return;
-      const [session] = await tx.select().from(sessions).where(eq(sessions.id, sessionId));
+      // Chat acquires the same session lock before writing a reminder. Recheck
+      // after inference, including grants cancelled before this transaction.
+      const [session] = await tx.select().from(sessions).where(eq(sessions.id, sessionId)).for("update");
       if (!session || !discoverable(config, session)) return;
       for (const p of changes) {
         if (p.sessionId !== sessionId) continue;
@@ -212,13 +218,36 @@ export function discovery(db: Database, namespace: string, config: ProactiveConf
         const evidence = [p.quote, p.historicalEvidence].filter(Boolean).join("\n");
         const bound = p.priorId ? { ...p.matter, priorId: p.priorId, triggerId: p.messageId } : p.matter;
         if (strict && p.operation === "schedule" && !await checkSources(tx, namespace, sessionId, bound, evidence)) continue;
-        const fields = { objective: p.objective, evidence, matter: bound, dueAt, nextAt: dueAt };
+        const fields = { objective: p.objective, evidence, matter: { ...bound, intentId: p.messageId }, dueAt, nextAt: dueAt };
         if (p.id && p.revision !== undefined) {
+          const target = and(live(namespace, p.sessionId), eq(followUps.source, "discovered"), eq(followUps.id, p.id));
+          const [current] = await tx.select().from(followUps).where(target).for("update");
+          if (!current) continue;
+          // A wake advances revision, but only a new scheduling turn replaces
+          // intentId. Even identical wording in a later turn is a new grant.
+          if (current.revision !== p.revision && (p.operation !== "close" ||
+              p.expectedIntent !== (current.matter?.intentId ?? null))) continue;
           const change = p.operation === "close" ? { state: "closed" as const }
             : { ...fields, taskId: null, state: "ready" as const };
-          await tx.update(followUps).set({ ...advance(), ...change }).where(and(live(namespace, p.sessionId),
-            eq(followUps.source, "discovered"), eq(followUps.id, p.id), eq(followUps.revision, p.revision)));
+          const [updated] = await tx.update(followUps).set({ ...advance(), ...change })
+            .where(and(target, eq(followUps.revision, current.revision))).returning({ id: followUps.id });
+          if (!updated) throw new Error("Discovery update lost its target");
         } else if (p.operation === "schedule") {
+          const columns = { evidence: followUps.evidence, objective: followUps.objective, matter: followUps.matter };
+          const active = await tx.select(columns).from(followUps).where(and(live(namespace, sessionId),
+            inArray(followUps.source, ["user", "discovered"])));
+          if (active.some(r => overlaps(r, p.matter))) continue;
+          const [source] = await tx.select({ seq: messages.seq }).from(messages)
+            .where(and(eq(messages.id, p.messageId), eq(messages.sessionId, sessionId)));
+          if (source) {
+            // user:<message UUID>:<fingerprint>. Compare turn order, not completion time.
+            const ended = await tx.select(columns)
+              .from(followUps).innerJoin(messages, sql`substr(${followUps.key}, 6, 36) = cast(${messages.id} as text)`)
+              .where(and(eq(followUps.namespace, namespace), eq(followUps.sessionId, sessionId),
+                eq(followUps.source, "user"), eq(followUps.state, "closed"), eq(messages.sessionId, sessionId),
+                eq(messages.role, "user"), gte(messages.seq, source.seq)));
+            if (ended.some(r => overlaps(r, p.matter))) continue;
+          }
           await tx.insert(followUps).values({ ...fields, namespace, sessionId: p.sessionId, source: "discovered",
             key: "discovered:" + p.messageId + ":" + createHash("sha256").update(p.objective).digest("hex") }).onConflictDoNothing();
         }

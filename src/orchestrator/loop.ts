@@ -3,6 +3,7 @@ import type { LanguageModel, ModelMessage, SystemModelMessage, ToolSet } from "a
 import type { NewMessage } from "../db/schema";
 import { chatLimits, runBudget } from "../skills/budget";
 import type { SkillRuntime } from "../skills/runtime";
+import { originalUserText } from "../context/untrusted";
 import { taskReceipts } from "./receipts";
 import { isNoEvidence, noMemoryReply } from "../memory/evidence";
 
@@ -13,6 +14,31 @@ type Context = {
   onUnverifiedClaim?: (action: "dispatch" | "cancel") => void;
   canTarget?: (id: string, quote?: string) => boolean;
 };
+
+// Bind new chat assignments to a complete span of this turn, before any replacement or write.
+// Never match against older messages, escaped prompt text, or the appended task ledger.
+function matchesMaterial(messages: ModelMessage[], text: unknown) {
+  const current = messages.findLast(message => message.role === "user");
+  if (typeof current?.content !== "string" || typeof text !== "string") return;
+  const source = originalUserText(current.content);
+  if (!text || !text.isWellFormed()) return;
+  // Count whole quoted spans only. A second occurrence inside a longer draft is not ambiguous.
+  let matched = false;
+  for (const [open, close] of ["「」", "『』", "“”", '""', "‘’", "''", "``"]) {
+    const span = open + text + close;
+    const start = source.indexOf(span);
+    if (start < 0) continue;
+    if (text.includes(close) || source.lastIndexOf(span) !== start) return;
+    if (matched) return;
+    matched = true;
+  }
+  if (matched) return true;
+  // For an unquoted body, require the entire suffix. Never trim or normalize line endings.
+  const boundary = /[：:]\r?\n|[：:\n]/u.exec(source);
+  if (source === text || (boundary && source.slice(boundary.index + boundary[0].length) === text)) {
+    return true;
+  }
+}
 
 export async function orchestrate(
   model: LanguageModel,
@@ -41,6 +67,11 @@ export async function orchestrate(
     if (!confirmedTarget(input.replaceTaskId, input.targetQuote)) return { status: "ask_which_task" };
     if (changeDenied || (replacement && input.replaceTaskId !== replacement)) return { status: "replacement_required" };
     replacement = input.replaceTaskId;
+    if (!context.proactive && input.taskType === "run_skill") {
+      if (!matchesMaterial(context.messages, input.payload?.text)) return { status: "material_mismatch",
+        guidance: "Use the full quoted text or body after the first colon or newline in the latest request. " +
+          "Copy whitespace and literal characters exactly. If ambiguous, ask for the material again." };
+    }
     const result = await submit(input, options);
     if (result?.status === "not_cancellable") changeDenied = true;
     if (result?.status === "pending" && input.taskType === "run_skill") {

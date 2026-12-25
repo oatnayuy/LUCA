@@ -4,6 +4,7 @@ import { z } from "zod";
 import type { ScopeType } from "../db/schema";
 import { deliverySchema, uniqueExcerpt } from "./completion";
 import type { CompletionCriteria } from "./completion";
+import { validMeasurementReport } from "./measurementReport";
 
 export type SkillBinding = {
   instructions(): string;
@@ -36,17 +37,7 @@ const counts = z.strictObject({ characters: z.number().int().nonnegative(), line
 function matchesCounts(report: string, result?: unknown) {
   // Without a receipt this text is the qualitative part. Measurements belong to the renderer.
   const parsed = result === undefined ? undefined : counts.parse(result);
-  const plain = report.replace(/[*_`]/g, "").normalize("NFKC");
-  if (/^\d+$/.test(plain)) return Number(plain) === parsed?.characters || Number(plain) === parsed?.lines;
-  for (const match of plain.matchAll(/(?<![第\d])(\d+)\s*(characters?\b|chars?\b|lines?\b|个?字符|个?字(?!节)|行(?!业|动|程))/giu)) {
-    const expected = /^(lines?|行)$/i.test(match[2]) ? parsed?.lines : parsed?.characters;
-    if (Number(match[1]) !== expected) return false;
-  }
-  for (const match of plain.matchAll(/(characters?|chars?|lines?|字符数|字数|行数)["']?\s*[:=]\s*["']?(\d+)/giu)) {
-    const expected = /^(lines?|行数)$/i.test(match[1]) ? parsed?.lines : parsed?.characters;
-    if (Number(match[2]) !== expected) return false;
-  }
-  return true;
+  return validMeasurementReport(report, parsed);
 }
 
 const metrics: SkillBinding = {

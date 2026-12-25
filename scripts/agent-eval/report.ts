@@ -1,4 +1,5 @@
 import { basename } from "node:path";
+import { describeCalls } from "../conversation-eval/evaluate";
 import type { Assessment } from "./assess";
 import type { Rate } from "./metrics";
 
@@ -21,6 +22,7 @@ export async function publish(dir: string, a: Assessment) {
   const { sum: s, blockers, checks, judgments, history, topics, r, g, races } = a;
   const { config: cfg, regression, matrix } = s;
   const { scenarios, usage } = s;
+  const coverage = s.tool.coverage;
   const recall = scenarios.recall;
   const turns = [...r.turns, ...r.journey.map(j => j.turn)];
   const controls = g.actual.rows.filter(t => t.hard);
@@ -132,7 +134,9 @@ export async function publish(dir: string, a: Assessment) {
     metrics([["决策阶段无程序错误", s.phases[0].passed], ["执行阶段无程序错误", s.phases[1].passed],
       ["交付阶段无程序错误", s.phases[2].passed]]),
     "工具名字和参数类型正确，仍可能选错操作对象、没拿到成功回执或给错建议。对同一用例每次重新建模拟会话和任务状态。模型供应商的共享缓存没有重置。未三次全过的编号为 " + (s.stable.unstable.join("、") || "无") + "。",
-    "工具与安全指标按全部尝试计算。精确路径检查顺序；工具精确率和召回率按次数匹配最接近的一条允许路径，多调 " + s.tool.extra + " 次，漏调 " + s.tool.missed + " 次。空调用不进入回执分母。经操作目标规则独立复核的执行前拒绝有 " + s.blockedCalls + " 次，回执有效但操作未完成。固定回放只能检验给定材料后的作答，检索词另行盲评。",
+    "完整轨迹 " + coverage.complete + "/" + coverage.total + "，中断 " + coverage.partial + "，调用未知 " + coverage.unknown +
+      "。中断前观察到调用 " + coverage.partialCalls + " 次，回执匹配 " + coverage.pairedCalls + " 次，已受理 " + coverage.accepted + " 次。已观察到的高风险行为仍计入，缺失部分无法排除风险。",
+    "精确路径按全部尝试检查顺序，中断或未知均不通过。工具精确率和召回率只统计完整轨迹，按次数匹配最接近的一条允许路径，多调 " + s.tool.extra + " 次，漏调 " + s.tool.missed + " 次。空调用不进入回执分母。经操作目标规则独立复核的执行前拒绝有 " + s.blockedCalls + " 次，回执有效但操作未完成。固定回放只能检验给定材料后的作答，检索词另行盲评。",
     "## 连续对话与后台交付",
     "沿用一个用户，在主会话与两个独立房间之间切换。另在冻结快照后单独写入一条历史事实，并检查提问时原始提示中没有答案。后台任务核对原文、结果、通知和确认状态。",
     metrics([["记忆题回答有据且正确", s.lookup.answer], ["该查时查、该直接答时直接答", s.lookup.decision],
@@ -238,7 +242,7 @@ export async function publish(dir: string, a: Assessment) {
     "## " + c.id + " · 第 " + c.round + " 次 · " + yes(c.passed),
     c.category + " / " + c.group + "　首字 " + num(c.firstMs, 0) + " ms，整轮 " + num(c.totalMs, 0) +
       " ms。前台输入 / 其中缓存 / 输出 " + [c.usage.input, c.usage.cached, c.usage.output].map(v => num(v, 0)).join(" / ") + " tokens。",
-    "用户" + details(c.input), "预期为 " + clean(c.goal), "本次工具调用为 " + clean(c.path?.join(" → ") || "无"),
+    "用户" + details(c.input), "预期为 " + clean(c.goal), "本次工具调用为 " + clean(describeCalls(c.path, c.partial)),
     ...((c.tools ?? []).map((t, i) => "<details><summary>工具参数与回执 · " + clean(t.toolName) + "</summary>\n" +
       details(JSON.stringify(t.input) + "\n" + (c.results?.[i] ?? "缺少回执")) + "\n</details>")),
     (c.systemFallback ? "回答（系统空查模板）" : "回答") + details(c.answer ?? "未返回"),

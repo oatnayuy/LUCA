@@ -119,7 +119,7 @@ export const followUps = pgTable("follow_ups", {
   source: text({ enum: ["user", "app", "discovered"] }).notNull(),
   objective: text().notNull(),
   evidence: text(),
-  matter: jsonb().$type<{ subject: string; aspect: string | null; priorId?: string; triggerId?: string }>(),
+  matter: jsonb().$type<{ subject: string; aspect: string | null; intentId?: string; priorId?: string; triggerId?: string }>(),
   skill: text(),
   direct: boolean().notNull().default(false),
   quietHours: jsonb("quiet_hours").$type<{ start: string; end: string; timeZone: string }>(),

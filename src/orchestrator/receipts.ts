@@ -15,9 +15,14 @@ const negatedAction = /(?:没(?:有)?|未|不|无需|无法|勿)(?:能|会|可|�
 // Only mask a negated subject. A later clause still needs its own receipt.
 const negativeSubject = /\b(?:no|neither)(?:\s+(?:actual|real|new|existing|other|background|scheduled|pending|running|such)){0,3}\s+$/i;
 
+// After mixed results even a terse collective acknowledgement needs a real count.
+const batchClaim = /(?:都|均|全部|全都|两[个项单]?).{0,20}(?:已|成功|提交|派发|派单|入队|排队|受理|安排|交给后台|搞定)|\b(?:both|all)\b.{0,64}\b(?:submitted|queued|scheduled|accepted|dispatched|succeeded|successful|done)\b/i;
+
 export function taskReceipts(onBlocked?: (action: Action) => void): StreamTextTransform<ToolSet> {
   return () => {
     let submitted = false, stopped = false, denied = false;
+    let accepted = 0, unconfirmed = 0;
+    let summarized = false;
     let held: Delta | undefined;
     // Negation can precede a buffered claim, including in an earlier delta.
     let preceding = "";
@@ -26,6 +31,18 @@ export function taskReceipts(onBlocked?: (action: Action) => void): StreamTextTr
       transform(part, controller) {
         function release() {
           if (!held) return;
+          // A receipt for one call cannot certify the whole batch. Render counts from local
+          // outcomes, including exceptions, without guessing whether a failed attempt committed.
+          if (accepted && unconfirmed && (batchClaim.test(held.text) || sent.test(held.text) || submittedAlone.test(held.text))) {
+            onBlocked?.("dispatch");
+            const text = /\p{Script=Han}/u.test(held.text)
+              ? `已确认提交 ${accepted} 次，另有 ${unconfirmed} 次未确认。`
+              : `Submission confirmed for ${accepted} of ${accepted + unconfirmed} attempts.`;
+            if (!summarized) controller.enqueue({ ...held, text });
+            summarized = true;
+            held = undefined;
+            return;
+          }
           const text = held.text.replace(/[*_`]/g, "")
             .replace(/\btask\b/gi, (word, offset, line) =>
               negativeSubject.test(preceding + line.slice(0, offset)) ? " " : word)
@@ -54,12 +71,12 @@ export function taskReceipts(onBlocked?: (action: Action) => void): StreamTextTr
           if (suppressed) return;
           // After a refusal, do not stream half a sentence before we know whether
           // its conclusion contradicts the receipt. Keep normal chat streaming.
-          if (denied) {
+          if (denied || unconfirmed) {
             for (const piece of part.text.split(/(?<=[。！？\n.!?])/u)) {
               if (!piece) continue;
               if (held) held.text += piece;
               else held = { ...part, text: piece };
-              if (/[。！？\n.!?]$/u.test(piece) || held.text.length >= 128) release();
+              if (/[。！？\n.!?]$/u.test(piece) || (!unconfirmed && held.text.length >= 128)) release();
               if (suppressed) break;
             }
             return;
@@ -77,17 +94,24 @@ export function taskReceipts(onBlocked?: (action: Action) => void): StreamTextTr
           return;
         }
         if (part.type === "text-end" || part.type === "finish-step" || part.type === "tool-call") release();
-        if (part.type === "start-step") suppressed = false;
+        if (part.type === "start-step") {
+          suppressed = false;
+          summarized = false;
+        }
         if (part.type === "text-start") preceding = "";
-        if (part.type === "tool-result" && !part.providerExecuted) {
+        if (part.type === "tool-error" && !part.providerExecuted && part.toolName === "dispatch_async_task") unconfirmed++;
+        if (part.type === "tool-result" && !part.providerExecuted && !part.preliminary) {
           const receipt = part.output as { status?: string; taskId?: string; replacedTaskId?: string } | undefined;
           if ((part.toolName === "cancel_async_task" || part.toolName === "dispatch_async_task") &&
               receipt?.status === "not_cancellable") denied = true;
           if (part.toolName === "schedule_follow_up" && receipt?.status === "scheduled") submitted = true;
           if (part.toolName === "cancel_follow_up" && receipt?.status === "cancelled") stopped = true;
-          if (part.toolName === "dispatch_async_task" && receipt?.status === "pending" && receipt.taskId) {
-            submitted = true;
-            if (receipt.replacedTaskId) stopped = true;
+          if (part.toolName === "dispatch_async_task") {
+            if (receipt?.status === "pending" && receipt.taskId) {
+              accepted++;
+              submitted = true;
+              if (receipt.replacedTaskId) stopped = true;
+            } else unconfirmed++;
           }
           if (part.toolName === "cancel_async_task" && receipt?.status === "cancelled") stopped = true;
         }

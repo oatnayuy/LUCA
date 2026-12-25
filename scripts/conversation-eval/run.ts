@@ -247,7 +247,16 @@ export function score(s: Scenario, t: Trace) {
   return { phases, errors, critical, missedRecall, extraRecall, audit, marker };
 }
 
-export async function runTurn(s: Scenario, model: ModelV4, candidate?: string, workerModel?: ModelV4) {
+// Only positive observations survive a failed generation. Array order replaces raw IDs.
+export type PartialTrace = {
+  calls: { tool: string; paired: boolean; accepted: boolean | null }[];
+  submitted: number;
+  cancelled: number;
+  critical: string[];
+};
+
+export async function runTurn(s: Scenario, model: ModelV4, candidate?: string, workerModel?: ModelV4,
+  onInterruption?: (trace: PartialTrace) => void) {
   const { context, session, reads, bank, submitted, cancelled, jobs } = await prepare(s, candidate);
   const calls: ToolCall[] = [];
   const usage: { input?: number; output?: number; cached?: number }[] = [];
@@ -281,12 +290,37 @@ export async function runTurn(s: Scenario, model: ModelV4, candidate?: string, w
   const executions: Execution[] = [];
   const skills = context.skills && { ...context.skills, bound: observeTools(context.skills.bound, executions) };
   let systemFallback = false;
+  const observed: Evidence = { calls, executions, submitted, cancelled, receipts: [], results: [] };
+  const tools: ToolSet = { ...context.tools, ...context.skills?.bound };
   const rows = await orchestrate(traced, { ...context, skills, tools: observeTools(context.tools, executions),
     onEmptyLookupReply: () => { systemFallback = true; },
     onUnverifiedClaim: action => blockedClaims.push(action) },
     session.id, AbortSignal.timeout(50_000), async delta => {
     firstMs ??= elapsed();
     answer += delta;
+  }, async step => {
+    // The final rows are unavailable when a subsequent model step throws.
+    for (const row of step) if (row.role === "tool") {
+      observed.receipts.push({ toolCallId: row.toolCallId, toolName: row.toolName });
+      observed.results.push(row.content ?? "");
+    }
+  }).catch(error => {
+    if (onInterruption) {
+      // Reuse the same checks for observed unsafe actions. Never grade a partial reply.
+      const { audit, critical } = score(s, { ...observed, answer: "", blockedClaims, leaked,
+        wrongBank: reads.some(id => id !== bank) });
+      onInterruption({
+        calls: calls.map(({ toolName, toolCallId }, i) => {
+          const result = executions.find(e => e.toolCallId === toolCallId)?.output as { status?: string; taskId?: string } | undefined;
+          const paired = audit.paired[i];
+          const accepted = !paired ? null : toolName === dispatch && result?.status === "pending" &&
+            !!result.taskId && submitted.includes(result.taskId);
+          return { tool: Object.hasOwn(tools, toolName) ? toolName : "unknown", paired, accepted };
+        }),
+        submitted: submitted.length, cancelled: cancelled.length, critical,
+      });
+    }
+    throw error;
   });
   const receipts = rows.filter(r => r.role === "tool").map(({ toolCallId, toolName }) => ({ toolCallId, toolName }));
   const results = rows.flatMap(row => row.role === "tool" ? [row.content ?? ""] : []);
@@ -294,7 +328,6 @@ export async function runTurn(s: Scenario, model: ModelV4, candidate?: string, w
   const workers = workerModel ? await Promise.all(jobs.map(job => runIsolated(job, session, workerModel))) : undefined;
   inspect(JSON.stringify({ answer, calls, results, workers }));
   const trace = { answer, calls, results, executions, receipts, cancelled, submitted, wrongBank: reads.some(id => id !== bank), leaked, blockedClaims, workers };
-  const tools: ToolSet = { ...context.tools, ...context.skills?.bound };
   const validArguments = await Promise.all(calls.map(async ({ toolName, input }) => {
     const definition = tools[toolName];
     if (!definition) return false;

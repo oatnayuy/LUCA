@@ -6,9 +6,10 @@ import type { Database } from "../db";
 import { messages, sessions } from "../db/schema";
 import type { Message, Session } from "../db/schema";
 import { estimateTokens } from "../llm/tokens";
+import { recallForModel } from "../memory/evidence";
 import type { MemoryProvider } from "../memory/interface";
 import { atomicUnits } from "./assembler";
-import { untrusted } from "./untrusted";
+import { originalUserText, untrusted } from "./untrusted";
 
 const summarySchema = z.object({
   constraintsAndPreferences: z.string(),
@@ -17,6 +18,43 @@ const summarySchema = z.object({
 });
 
 export type Summarize = (previous: string, archived: Message[], signal?: AbortSignal) => Promise<string>;
+
+const toolLimit = 2000;
+const truncated = "\n[tool result truncated]";
+const recallReceipt = z.strictObject({ type: z.literal("json"), value: z.string() });
+
+// Apply the recall budget to decoded evidence. For oversized legacy results,
+// share space between both ends, reserving complete boundary lines when they fit.
+function summaryMatches(text: string) {
+  if (text.length <= toolLimit) return text;
+  const gap = truncated + "\n";
+  const room = toolLimit - gap.length;
+  const first = text.indexOf("\n");
+  const last = text.length - text.lastIndexOf("\n") - 1;
+  let split = Math.floor(room / 2);
+  if (first >= 0 && first + last <= room) split = Math.max(first, Math.min(split, room - last));
+  const left = text.lastIndexOf("\n", split);
+  const head = text.slice(0, left < 0 ? split : left).replace(/[\uD800-\uDBFF]$/, "");
+  const start = text.length - (room - head.length);
+  const right = text.indexOf("\n", start - 1);
+  const tail = text.slice(right < 0 ? start : right + 1).replace(/^[\uDC00-\uDFFF]/, "");
+  return head + gap + tail;
+}
+
+function summaryTool(toolName: string | null, content: string) {
+  if (toolName === "recall_memory") {
+    let raw: unknown;
+    try { raw = JSON.parse(content); } catch { /* Legacy plain text. */ }
+    const receipt = recallReceipt.safeParse(raw);
+    if (receipt.success) {
+      const text = originalUserText(receipt.data.value);
+      // Only unwrap canonical receipts. The outer archive escapes the data once.
+      if (untrusted(text) === receipt.data.value) return recallForModel(summaryMatches(text));
+    }
+  }
+  return content.length <= toolLimit ? content :
+    content.slice(0, toolLimit).replace(/[\uD800-\uDBFF]$/, "") + truncated;
+}
 
 export function summarizeWith(model: LanguageModel): Summarize {
   return async (previous, archived, signal) => {
@@ -31,8 +69,8 @@ export function summarizeWith(model: LanguageModel): Summarize {
       prompt: untrusted(JSON.stringify({
         previous,
         archived: archived.map(({ role, content, status, toolCalls, toolCallId, toolName }) =>
-          ({ role, ...(status === "interrupted" && { status }), content: role === "tool" && content && content.length > 2000
-            ? content.slice(0, 2000) + "\n[tool result truncated]" : content,
+          ({ role, ...(status === "interrupted" && { status }),
+            content: role === "tool" && content ? summaryTool(toolName, content) : content,
             toolCalls, toolCallId, toolName })),
       })),
       output: Output.object({ schema: summarySchema }),

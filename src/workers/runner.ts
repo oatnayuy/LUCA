@@ -74,10 +74,13 @@ export function startWorker(
 
     try {
       if (!token || !await job.extendLock(token, taskLeaseMs)) throw new Error("Worker lost job ownership");
-      if (await finishTask(db, task, outcome, task.updatedAt)) {
-        void taskQueueConfig.dispatch.notify(task.userId)
-          .catch(() => console.error("task_signal_failed", { taskId }));
+      if (!await finishTask(db, task, outcome, task.updatedAt)) {
+        span.update({ metadata: { ...metadata, committed: false, steps } });
+        console.info("worker_result_discarded", { taskId, sessionId: task.sourceSessionId, steps });
+        return;
       }
+      void taskQueueConfig.dispatch.notify(task.userId)
+        .catch(() => console.error("task_signal_failed", { taskId }));
       span.update({ metadata: { ...metadata, status: outcome.status, steps } });
       if (outcome.status === "failed") span.update({ level: "ERROR", statusMessage: outcome.errorMessage });
       console.info("worker_finished", { taskId, sessionId: task.sourceSessionId, status: outcome.status, steps });

@@ -1,4 +1,6 @@
-import { digest } from "./hindsight/erasure";
+import { escapeUserText } from "../context/untrusted";
+import type { Request } from "./pages/catalog";
+import { digest, intact, inventory, targetFor } from "./hindsight/erasure";
 import { and, desc, eq, inArray, ne, sql } from "drizzle-orm";
 import type { Database, DbTransaction } from "../db";
 import { erasures, memoryMasks, memoryVisible, messages, sessions } from "../db/schema";
@@ -50,11 +52,44 @@ export async function deniedDocuments(db: Store, bank: string) {
 
 // Native page generation can read any world fact in this bank. A job may
 // exclude itself only after its own documents have passed readback.
-export async function pageWritesHeld(db: Store, bank: string, completed?: string) {
-  const [held] = await db.select({ id: erasures.id }).from(erasures)
+export async function pageWritesHeld(db: Store, bank: string, completed?: string, request?: Request) {
+  const jobs = await db.select({ targets: erasures.targets, state: erasures.state, session: erasures.session }).from(erasures)
     .where(and(eq(erasures.bank, bank), inArray(erasures.state, ["pending", "isolated"]),
-      completed ? ne(erasures.id, completed) : undefined)).limit(1);
-  return !!held;
+      completed ? ne(erasures.id, completed) : undefined));
+  if (!jobs.length) return false;
+  if (!request || jobs.some(j => j.state !== "isolated")) return true;
+
+  // The caller holds the bank lease. Native generation is not scoped to the
+  // organizer's hits. Retire only exact, intact mixed units, never their
+  // documents. A lost response is handled by the next read, not a blind retry.
+  const targets = jobs.flatMap(j => j.targets);
+  let rows = await inventory(request);
+  for (const target of targets) {
+    const row = rows.find(r => r.id === target.unit);
+    if (!row || row.document_id !== target.document) return true;
+    if (row.state === "invalidated") continue;
+    if (!await intact(request, bank, target, rows)) return true;
+    await request("PATCH", "/memories/" + target.unit, { state: "invalidated", reason: "LUCA isolation" });
+  }
+  rows = await inventory(request);
+  if (targets.some(t => !rows.some(r => r.id === t.unit && r.document_id === t.document &&
+      r.state === "invalidated") || rows.some(r => r.document_id === t.document && r.id !== t.unit))) return true;
+  // Reject unknown provenance and any reactivated/retired document before
+  // HS can construct a model prompt, including a refresh on another page.
+  const fence = await deniedDocuments(db, bank);
+  const live = rows.filter(r => r.state === "valid");
+  if (live.some(r => !targetFor(r) || blocked(fence, r.document_id!, r.id, r.text))) return true;
+  const [owner] = await db.select({ user: sessions.userId }).from(sessions).where(eq(sessions.id, jobs[0].session));
+  if (!owner) return true;
+  for (let i = 0; i < live.length; i += 500) {
+    const group = live.slice(i, i + 500);
+    const known = await db.select({ id: messages.id, session: messages.sessionId }).from(messages)
+      .innerJoin(sessions, eq(sessions.id, messages.sessionId))
+      .where(and(eq(sessions.userId, owner.user), eq(messages.role, "user"), eq(messages.status, "done"),
+        inArray(messages.id, group.map(r => r.metadata.message_id!))));
+    if (group.some(r => !known.some(k => k.id === r.metadata.message_id && k.session === r.metadata.session_id))) return true;
+  }
+  return false;
 }
 
 export async function hiddenPages(db: Store, bank: string) {
@@ -68,13 +103,25 @@ export async function maskReply(tx: DbTransaction, session: string, id: string) 
     on conflict do nothing`);
 }
 
-export async function quarantine(tx: DbTransaction, user: string, ids: string[]) {
+export async function quarantine(tx: DbTransaction, user: string, ids: string[], quotes: string[]) {
   const rooms = await tx.select({ id: sessions.id }).from(sessions).where(eq(sessions.userId, user))
     .orderBy(sessions.id).for("update");
   const roomIds = rooms.map(r => r.id);
   const [last] = await tx.select({ seq: messages.seq }).from(messages)
     .where(inArray(messages.sessionId, roomIds)).orderBy(desc(messages.seq)).limit(1);
   await tx.insert(memoryMasks).values(ids.map(messageId => ({ messageId }))).onConflictDoNothing();
+  // A different user turn can quote the same evidence even when it never
+  // became a second fact. Compare literal content without storing a new copy.
+  const excerpts = [...new Set(quotes.flatMap(q => {
+    const clause = q.replace(/^[\s，,。.!！?？；;、]+|[\s，,。.!！?？；;、]+$/gu, "");
+    return [clause, escapeUserText(clause)];
+  }).filter(Boolean))];
+  if (excerpts.length) await tx.execute(sql`insert into memory_masks(message_id)
+    select id from messages where session_id in (select id from sessions where user_id = ${user})
+    and role = 'user' and exists (
+      select 1 from unnest(array[${sql.join(excerpts.map(q => sql`${q}`), sql`, `)}]::text[]) as q
+      where strpos(lower(content), lower(q)) > 0)
+    on conflict do nothing`);
   // Historic tool results and free-form answers may repeat a fact without
   // attribution. Do not remove transcript rows or invalidate unrelated facts.
   await tx.execute(sql`insert into memory_masks(message_id)

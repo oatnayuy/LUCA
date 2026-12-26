@@ -16,13 +16,19 @@ export type Source = z.infer<typeof unit>;
 export async function inventory(request: Request) {
   const rows: Source[] = [];
   for (const state of ["valid", "invalidated"]) {
-    const result = z.object({ total: z.number(), items: z.array(unit) }).parse(
-      await request("GET", "/memories/list?type=world&limit=1000&state=" + state));
-    if (result.total !== result.items.length) throw new Error("Inventory exceeds limit");
-    rows.push(...result.items);
+    let offset = 0, total: number | undefined;
+    do {
+      const result = z.object({ total: z.int().nonnegative(), offset: z.int().optional(), items: z.array(unit).max(120) })
+        .parse(await request("GET", "/memories/list?type=world&time_field=updated_at&limit=120&state=" + state + "&offset=" + offset));
+      total ??= result.total;
+      if (total !== result.total || (result.offset ?? 0) !== offset || (!result.items.length && offset < total) ||
+          result.items.some(r => r.fact_type !== "world" || r.state !== state)) throw new Error("Unstable inventory");
+      offset += result.items.length;
+      if (offset > total) throw new Error("Invalid inventory count");
+      rows.push(...result.items);
+    } while (offset < total);
   }
-  if (new Set(rows.map(r => r.id)).size !== rows.length || rows.length > 120 ||
-      rows.reduce((n, r) => n + r.text.length, 0) > 20000) throw new Error("Unsafe inventory");
+  if (new Set(rows.map(r => r.id)).size !== rows.length) throw new Error("Duplicate inventory entry");
   return rows.sort((a, b) => a.id.localeCompare(b.id));
 }
 

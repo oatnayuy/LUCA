@@ -1,9 +1,9 @@
 import { memoryVisible } from "../db/schema";
 import { generateText, Output } from "ai";
 import type { LanguageModel } from "ai";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, asc, eq, gt, inArray } from "drizzle-orm";
 import { z } from "zod";
-import type { Database } from "../db";
+import type { Database, DbTransaction } from "../db";
 import { messages, sessions } from "../db/schema";
 import type { Message, Session } from "../db/schema";
 import { estimateTokens } from "../llm/tokens";
@@ -110,12 +110,40 @@ export function splitForCompaction(rows: Message[], keepRecentTokens: number) {
   return units.slice(0, cut).flat();
 }
 
+// A cleared summary must never be rebuilt from cached evidence, previous
+// replies, task ledgers or tool results. Re-read only visible user originals.
+// Work in bounded windows and publish only if the erasure epoch still matches.
+export async function rebuildArchive(db: Database, session: Session, summarize: Summarize,
+  signal: AbortSignal, current: () => Promise<boolean>) {
+  let previous = "", after = 0n;
+  for (;;) {
+    signal.throwIfAborted();
+    const batch = await db.select().from(messages).where(and(eq(messages.sessionId, session.id),
+      eq(messages.isCompacted, true), eq(messages.role, "user"), eq(messages.status, "done"),
+      memoryVisible, gt(messages.seq, after))).orderBy(asc(messages.seq)).limit(128);
+    if (!batch.length) return previous || null;
+    const clean: Message[] = [];
+    let tokens = 0;
+    for (const row of batch) {
+      const content = untrusted(originalUserText(row.content ?? ""));
+      const size = estimateTokens(content);
+      if (clean.length && tokens + size > 48000) break;
+      clean.push({ ...row, content });
+      tokens += size;
+      after = row.seq;
+    }
+    if (!await current()) throw new Error("Memory changed");
+    previous = await summarize(previous, clean, signal);
+    if (!previous.trim()) throw new Error("Missing archive summary");
+  }
+}
+
 export async function compact(
   db: Database,
   session: Session,
   context: { estimatedTokens: number; rows: Message[] },
   options: { threshold: number; keepRecentTokens: number; summarize: Summarize; memory: MemoryProvider;
-    assertOwner?: () => Promise<void>; canCommit?: (current: Session) => Promise<boolean> },
+    assertOwner?: () => Promise<void>; canCommit?: (current: Session, tx: DbTransaction) => Promise<boolean> },
   signal?: AbortSignal,
 ): Promise<Session> {
   if (context.estimatedTokens <= options.threshold) return session;
@@ -136,7 +164,7 @@ export async function compact(
   return db.transaction(async (tx) => {
     const [current] = await tx.select().from(sessions).where(eq(sessions.id, session.id)).for("update");
     await options.assertOwner?.();
-    if (await options.canCommit?.(current) === false) return session;
+    if (await options.canCommit?.(current, tx) === false) return session;
     signal?.throwIfAborted();
     if (current.compactionSummary !== session.compactionSummary ||
         current.frozenMemorySnapshot !== session.frozenMemorySnapshot) return current;

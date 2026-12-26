@@ -1,4 +1,4 @@
-import { hiddenPages, staleInputs, pageWritesHeld } from "../barrier";
+import { deniedDocuments, blocked, hiddenPages, staleInputs, pageWritesHeld } from "../barrier";
 import type { LanguageModel } from "ai";
 import type Redis from "ioredis";
 import { z } from "zod";
@@ -48,9 +48,10 @@ type Review = (id: string, change?:
   | { digest: string; progress: string }) => Promise<string | undefined>;
 
 async function advance(job: Work, request: Request, bank: string, model: LanguageModel, signal: AbortSignal,
-  checkpoint: () => Promise<void>, review: Review, hidden: Set<string>): Promise<Work["outcome"]> {
+  checkpoint: () => Promise<void>, review: Review, hidden: Set<string>, denied: Set<string>): Promise<Work["outcome"]> {
   if (job.deferred) return "clarify";
   const catalog = await directory(request, !job.submitted);
+  const observed = catalog.pages; // Include hidden identities in the race check, never in selection.
   catalog.pages = catalog.pages.filter(p => !hidden.has(p.pageId));
   if (!job.submitted) {
     if ((!job.goal || job.goal === "remember") && !catalog.pages.length) return "unrelated";
@@ -58,6 +59,7 @@ async function advance(job: Work, request: Request, bank: string, model: Languag
     const facts = catalog.missing ? [] : await sources(request, job.user.slice(0, 500));
     if (!job.documents.every(doc => facts.some(f => f.document_id === doc &&
         f.metadata.session_id === job.sessionId && f.metadata.message_id === job.id))) return;
+    if (facts.some(f => blocked(denied, f.document_id, f.id, f.text))) return "incomplete";
     const selection = await selectPage(model, signal, job.user, job.goal, catalog.pages, facts, job.documents);
     const incoming = facts.filter(f => job.documents.includes(f.document_id) &&
       f.metadata.session_id === job.sessionId && f.metadata.message_id === job.id);
@@ -73,8 +75,9 @@ async function advance(job: Work, request: Request, bank: string, model: Languag
     const { target, required, force } = selection;
     const current = await directory(request);
     const page = resolve(current.pages, target);
+    if (page && hidden.has(page.pageId)) return "incomplete";
     // Reconsider concurrent changes before allocating a synonym.
-    if (!page && current.pages.some(p => !catalog.pages.some(o => o.pageId === p.pageId && o.title === p.title))) return;
+    if (!page && current.pages.some(p => !observed.some(o => o.pageId === p.pageId && o.title === p.title))) return;
     const ready = page ? current : await initialize(request, current);
     if (!page && ready.pages.some(p => !current.pages.some(o => p.pageId === o.pageId && p.title === o.title))) return;
     job.target = page ?? target;
@@ -119,6 +122,7 @@ async function advance(job: Work, request: Request, bank: string, model: Languag
   if (!job.dependencies?.length || !job.dependencies.every(d => note.facts.some(f => f.id === d.id &&
       f.text === d.text && f.document_id === d.document && f.metadata.session_id === d.session &&
       f.metadata.message_id === d.message))) return "unknown";
+  if (note.facts.some(f => blocked(denied, f.document_id, f.id, f.text))) return "incomplete";
   if (!await supported(model, signal, job.user, job.required, note)) {
     await review(page.pageId);
     return "unknown";
@@ -184,7 +188,14 @@ export function memoryOrganizer(config: OrganizerConfig, prefix: string, redis: 
       signal.throwIfAborted();
     };
     const remote = connection(config.baseURL, config.apiKey, bank, signal);
-    const request: Request = async (...args) => { await check(); return remote(...args); };
+    const checked: Request = async (...args) => { await check(); return remote(...args); };
+    const request: Request = async (...args) => {
+      // Selection may have spent seconds waiting on a model. Check again
+      // immediately before submitting any native generation.
+      if (args[0] === "POST" && (args[1] === "/pages" || args[1].endsWith("/refresh")) &&
+        await pageWritesHeld(config.db, bank, undefined, checked)) throw new Error("Page sources changed");
+      return checked(...args);
+    };
     const checkpoint = async (remove = false) => {
       const ok = await redis.eval(`
         if redis.call('get', KEYS[1]) ~= ARGV[1] then return 0 end
@@ -201,7 +212,7 @@ export function memoryOrganizer(config: OrganizerConfig, prefix: string, redis: 
       const hidden = await hiddenPages(config.db, bank);
       // HS page generation reads the bank independently. Do not submit it
       // while a withheld document could become fresh grounding.
-      const restricted = await pageWritesHeld(config.db, bank);
+      const restricted = await pageWritesHeld(config.db, bank, undefined, request).catch(() => true);
       const report = job.goal && await receipt(config.db, prefix, bank, job);
       if (job.goal && !report) return await checkpoint(true);
       const fact = job.documents.length ? "已保存本轮事实。" : "本轮没有新增事实。";
@@ -210,7 +221,9 @@ export function memoryOrganizer(config: OrganizerConfig, prefix: string, redis: 
         job.goal = undefined;
       }
       if (restricted) {
+        if (++job.attempts < 4) return await checkpoint();
         if (job.goal) { job.outcome = "incomplete"; await report?.(fact + outcomes.incomplete, true); }
+        else console.warn("memory_page_sources_unverified", { attempts: job.attempts });
         return await checkpoint(true);
       }
       job.attempts++;
@@ -219,7 +232,7 @@ export function memoryOrganizer(config: OrganizerConfig, prefix: string, redis: 
         const current = await redis.get(revision) ?? "0";
         if (!job.submitted) job.revision = current;
         job.outcome = job.revision === current
-          ? await advance(job, request, bank, model, signal, checkpoint, review, hidden) : "unknown";
+          ? await advance(job, request, bank, model, signal, checkpoint, review, hidden, await deniedDocuments(config.db, bank)) : "unknown";
       } catch {
         console.warn("memory_page_check_failed", { attempt: job.attempts });
       }

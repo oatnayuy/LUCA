@@ -6,7 +6,7 @@ import { startObservation } from "@langfuse/tracing";
 import { and, asc, desc, eq, gt, isNull, isNotNull, sql } from "drizzle-orm";
 import type Redis from "ioredis";
 import { appendUserMessage, assemble } from "../context/assembler";
-import { compact } from "../context/compactor";
+import { compact, rebuildArchive } from "../context/compactor";
 import type { Summarize } from "../context/compactor";
 import type { Database, DbTransaction } from "../db";
 import { originalUserText } from "../context/untrusted";
@@ -314,6 +314,18 @@ export function createGenerator(options: {
         }
         return context;
       };
+      if (epoch !== undefined && session.compactionSummary === null) {
+        const signal = AbortSignal.any([job.signal, AbortSignal.timeout(50_000)]);
+        const summary = await untilAborted(rebuildArchive(db, session, options.summarize(metadata, parent),
+          signal, async () => await generationEpoch(owner) === epoch), signal);
+        if (summary) session = await write(async (tx, current) => {
+          if (await barrier(tx, memoryKey(options.prefix, current)) !== epoch) throw new Error("Memory changed");
+          if (current.compactionSummary !== null) return current;
+          signal.throwIfAborted();
+          const [updated] = await tx.update(sessions).set({ compactionSummary: summary }).where(condition).returning();
+          return updated;
+        });
+      }
       let context = await buildContext(session);
       const prior = context.rows.at(-2);
       // A proactive message can be the first or an additional assistant message.
@@ -335,6 +347,7 @@ export function createGenerator(options: {
           session = await untilAborted(compact(db, session, context, {
             threshold: options.threshold, keepRecentTokens: options.keepRecentTokens,
             summarize: options.summarize(metadata, parent), memory, assertOwner: job.assertOwner,
+            canCommit: async (_, tx) => !memory.forget || await barrier(tx, memoryKey(options.prefix, owner)) === epoch,
           }, signal), signal);
         } catch (error) {
           console.error("compaction_failed", { ...metadata, error: error instanceof Error ? error.name : "unknown" });

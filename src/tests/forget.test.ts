@@ -1,7 +1,8 @@
 import { test, expect } from "bun:test";
 import { eq } from "drizzle-orm";
 import { erasures, followUps, messages, memoryVisible, sessions } from "../db/schema";
-import { excision } from "../memory/hindsight/erasure";
+import { rebuildArchive } from "../context/compactor";
+import { excision, inventory } from "../memory/hindsight/erasure";
 import { eraser, refreshPage } from "../memory/forget";
 import { deniedDocuments, pageWritesHeld, staleInputs } from "../memory/barrier";
 import { memoryKey } from "../memory/scope";
@@ -41,7 +42,8 @@ async function fixture(...plans: object[]) {
     if (!url.pathname.startsWith("/v1/default/banks/" + bank + "/")) return new Response(null, { status: 403 });
     if (path === "/memories/list") {
       const items = rows.filter(r => r.state === url.searchParams.get("state"));
-      return Response.json({ total: items.length, items });
+      const offset = Number(url.searchParams.get("offset")), limit = Number(url.searchParams.get("limit"));
+      return Response.json({ total: items.length, offset, items: items.slice(offset, offset + limit) });
     }
     if (path === "/pages/tree") return Response.json({ roots: [] });
     if (path === "/memories") {
@@ -320,4 +322,107 @@ test("delayed refresh resumes the original operation, never resubmits or accepts
     expect(await check()).toBe(false);
     expect(f.calls.filter(c => c.path.endsWith("/refresh"))).toHaveLength(1);
   } finally { await f.server.stop(true); }
+});
+
+test("a partial, duplicated, or reordered inventory never authorizes writes", async () => {
+  const row = { id: crypto.randomUUID(), document_id: null, text: "A", metadata: {}, state: "valid", fact_type: "world" };
+  for (const page of [
+    { offset: 1, total: 2, items: [row] },
+    { offset: 1, total: 3, items: [row] },
+    { offset: 1, total: 2, items: [] },
+    { offset: 0, total: 2, items: [{ ...row, id: crypto.randomUUID() }] },
+  ]) {
+    await expect(inventory(async (_, path) => path.includes("offset=0")
+      ? { offset: 0, total: 2, items: [row] } : page)).rejects.toThrow();
+  }
+});
+
+function expand(f: Awaited<ReturnType<typeof fixture>>) {
+  for (let i = 2; i < 121; i++) f.rows.push({
+    ...f.rows[0], id: "00000000-0000-4000-8000-" + String(i).padStart(12, "0"),
+    text: i === 120 ? "另一次提到七号楼" : "独立活动" + i, document_id: "turn-" + f.origin.id + "-fact-" + i,
+  });
+}
+
+test("late matches require the whole scan, global indices and the same confirmed version", async () => {
+  const select = [action("single"), action("single", command, [121])];
+  const approve = [action("confirm", confirm), action("confirm", confirm)];
+  const f = await fixture(...select, ...approve, ...select, ...approve);
+  try {
+    expand(f);
+    const before = f.rows.map(r => r.document_id);
+    expect(await f.send()).toMatchObject({ status: "confirm_scope", documents: 2 });
+    f.rows[80].text = "changed in another room";
+    expect((await f.send(confirm)).status).toBe("clarify");
+    expect(f.deletes).toEqual([]);
+    expect((await f.send()).status).toBe("confirm_scope");
+    expect(await f.send(confirm)).toMatchObject({ status: "documents_deleted", deleted: 2 });
+    expect(f.deletes).toEqual([before[0], before[120]]);
+    expect(f.rows.map(r => r.document_id)).toEqual(before.slice(1, 120));
+  } finally { await f.close(); }
+});
+
+test("ambiguity, out-of-batch IDs or a failed later decision abort the whole scan", async () => {
+  for (const later of [action("ambiguous", command, []), action("single"), {}]) {
+    const f = await fixture(action("single"), later);
+    try {
+      expand(f);
+      if ("intent" in later) expect((await f.send()).status).toBe("clarify");
+      else await expect(f.send()).rejects.toThrow();
+      expect(f.deletes).toEqual([]);
+      expect(f.rows.length).toBe(121);
+      expect((await deniedDocuments(f.db, f.bank)).size).toBe(0);
+    } finally { await f.close(); }
+  }
+});
+
+test("archive rebuild discards old summaries, tools, replies, task data and cross-room quotes", async () => {
+  const f = await fixture(action("single"));
+  try {
+    const [room] = await f.db.insert(sessions).values({ userId: f.userId, scopeType: "side", scopeId: "work",
+      compactionSummary: "七号楼", frozenMemorySnapshot: "七号楼" }).returning();
+    const common = { sessionId: room.id, status: "done" as const, isCompacted: true };
+    await f.db.insert(messages).values([
+      { ...common, role: "user", content: untrusted("计划甲") + "<tasks>旧回执</tasks>" },
+      { ...common, role: "user", content: untrusted("原话是七号楼。") },
+      { ...common, role: "assistant", content: "复述七号楼" },
+      { ...common, role: "tool", toolCallId: "r", toolName: "recall_memory", content: "七号楼" },
+    ]);
+    expect((await f.send()).status).toBe("documents_deleted");
+    const summarize = async (previous: string, rows: { content: string | null }[]) => {
+      expect(previous).toBe("");
+      expect(rows.map(r => r.content)).toEqual([untrusted("计划甲")]);
+      return "计划甲";
+    };
+    const signal = AbortSignal.timeout(4000);
+    await expect(rebuildArchive(f.db, room, summarize, signal, async () => false)).rejects.toThrow("Memory changed");
+    expect(await rebuildArchive(f.db, room, summarize, signal, async () => true)).toBe("计划甲");
+  } finally { await f.close(); }
+});
+
+test("native page work needs a read-back of every isolated source and fails closed on changed documents", async () => {
+  const f = await fixture(action("single", command, [], [1]));
+  try {
+    expect((await f.send()).status).toBe("isolated");
+    let writes = 0;
+    const check = () => pageWritesHeld(f.db, f.bank, undefined, async (method, path) => {
+      if (path.startsWith("/memories/list")) {
+        const items = f.rows.filter(r => path.includes("state=" + r.state));
+        return { items, total: items.length };
+      }
+      if (method === "PATCH") { writes++; return {}; }
+      return { id: f.rows[0].document_id, bank_id: f.bank, original_text: f.rows[0].text, memory_unit_count: 1 };
+    });
+    expect(await check()).toBe(true);
+    expect(writes).toBe(1);
+    f.rows[0].state = "invalidated";
+    expect(await check()).toBe(false);
+    expect(writes).toBe(1);
+    f.rows[1].metadata.session_id = crypto.randomUUID();
+    expect(await check()).toBe(true);
+    f.rows[0].state = "valid";
+    f.rows[0].text = "第三方编辑";
+    expect(await check()).toBe(true);
+    expect(writes).toBe(1);
+  } finally { await f.close(); }
 });

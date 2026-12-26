@@ -56,6 +56,11 @@ export async function runIdleCompaction(options: IdleCompactionOptions) {
       };
       const [latest] = await db.select().from(sessions).where(eq(sessions.id, session.id));
       if (!latest || !await available(latest)) { result.busy++; continue; }
+      // The next foreground turn must first rebuild from visible archived
+      // originals. Never replace an invalidated summary with just the tail.
+      if (session.compactionSummary === null && (await db.select({ id: messages.id }).from(messages)
+        .where(and(eq(messages.sessionId, session.id), eq(messages.isCompacted, true),
+          eq(messages.role, "user"), memoryVisible)).limit(1)).length) continue;
       const rows = await db.select().from(messages).where(and(eq(messages.sessionId, session.id),
         memoryVisible, eq(messages.isCompacted, false))).orderBy(asc(messages.seq));
       let skipped = false;

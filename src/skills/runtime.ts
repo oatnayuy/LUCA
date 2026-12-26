@@ -9,7 +9,9 @@ import type { Skill, SkillBinding, SkillCheck } from "./catalog";
 import type { Delivery } from "./completion";
 import { assignedMaterial, matchesMaterial } from "./completion";
 
-const reserved = new Set(["schedule_follow_up", "list_follow_ups", "cancel_follow_up", "notify_user", "complete_follow_up", "reschedule_follow_up", "load_skill", "dispatch_async_task", "get_task_status", "cancel_async_task", "recall_memory", "remember_memory", "quick_ping"]);
+const reserved = new Set(["schedule_follow_up", "list_follow_ups", "cancel_follow_up", "notify_user", "complete_follow_up", "reschedule_follow_up", "load_skill", "dispatch_async_task", "get_task_status", "cancel_async_task", "recall_memory", "remember_memory", "quick_ping",
+  "list_memory_pages", "read_memory_page", "organize_memory_page", "request_memory",
+  "search_side_messages", "read_side_message"]);
 const maxActive = 3;
 const maxInstructionTokens = 1800;
 

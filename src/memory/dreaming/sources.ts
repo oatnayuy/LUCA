@@ -20,6 +20,9 @@ export function sourceOrder(db: Database) {
 
 export function recordSources(db: Database, scopes: readonly string[] = ["main", "side"]) {
   return async (partition: string, turns: Turn[], decision: Decision) => {
+    // Untagged decisions are complete. The legacy omission detector would treat
+    // their empty topic lists as missing assignments and invent pages for them.
+    if (decision.facts !== undefined) return;
     const sources = [...turns, ...decision.groups.flatMap(g => g.facts.map(f => f.source))];
     const ids = [...new Set(sources.filter(t => scopes.includes(t.scopeType ?? "main")).map(t => t.id))];
     if (!ids.length) return;

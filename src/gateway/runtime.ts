@@ -7,6 +7,7 @@ import { summarizeWith } from "../context/compactor";
 import type { Database } from "../db";
 import { createModels, measureGeneration } from "../llm/provider";
 import { createHindsightAdapter } from "../memory/hindsight";
+import { createMemoryPages } from "../memory/pages";
 import { createMemoryService } from "../memory/service";
 import type { TraceParent } from "../llm/telemetry";
 import type { TaskDispatch } from "../orchestrator/controlTools";
@@ -24,6 +25,7 @@ export function inferenceServices(env: WorkerEnv, redis: Redis, db?: Database) {
     settleMs: dreamConfig.settleMs, pages: dreamConfig.enabled
       ? { ...dreamConfig, order: db && dreamConfig.pageMode === "current" ? sourceOrder(db) : undefined } : undefined });
   const memory = createMemoryService({
+    organizer: db && { db, baseURL: env.HINDSIGHT_BASE_URL, apiKey: env.HINDSIGHT_API_KEY },
     adapter, topics: db && dreamConfig.enabled ? { record: recordSources(db, dreamConfig.scopes) } : undefined,
     prefix: env.REDIS_PREFIX, redis, model: models.gate,
   });
@@ -36,6 +38,8 @@ export function inferenceServices(env: WorkerEnv, redis: Redis, db?: Database) {
 export function runtimeGateway(env: GatewayEnv, db: Database, redis: Redis, dispatch: TaskDispatch) {
   const services = inferenceServices(env, redis, db);
   const gateway = createGateway({
+    memoryPages: createMemoryPages({ baseURL: env.HINDSIGHT_BASE_URL, apiKey: env.HINDSIGHT_API_KEY,
+      prefix: env.REDIS_PREFIX, redis }),
     ...services, db, redis, prefix: env.REDIS_PREFIX, dispatch, authSecret: env.AUTH_SECRET,
     sideStyle: env.SIDE_STYLE_REFRESH === "turn" ? { mode: "turn" } : undefined,
   });

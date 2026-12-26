@@ -74,18 +74,19 @@ export async function runDemo(write: (line: string) => void, review = JSON.strin
   write("");
   write("2   Ask the same question in two conversations");
   say("You", question);
-  // Both sessions get the same scripted model. An empty lookup must stop the side turn before it can repeat the name.
+  // Both rooms share an account. Another account's empty lookup stops before the scripted name.
   const memories = new Map([[memoryKey("demo", main), "Mina Chen."]]);
-  for (const session of [main, side]) {
+  const other = { ...side, userId: "another-account" };
+  for (const session of [main, side, other]) {
     const answer = await turn(session, question, {
       recall_memory: tool({
         inputSchema: z.object({ query: z.literal("release approvals") }),
         execute: () => memories.get(memoryKey("demo", session)) ?? noEvidence,
       }),
     }, modelStream(call("recall_memory", { query: "release approvals" }), finish("tool-calls")), reply("Mina Chen."));
-    assert.deepEqual(answer.receipt, session === main ? "Mina Chen." : noEvidence);
-    assert.equal(answer.text, session === main ? answer.receipt : noMemoryReply(question));
-    say(session === main ? "Main" : "Side", answer.text);
+    assert.deepEqual(answer.receipt, session === other ? noEvidence : "Mina Chen.");
+    assert.equal(answer.text, session === other ? noMemoryReply(question) : answer.receipt);
+    say(session === main ? "Main" : session === other ? "Other" : "Side", answer.text);
   }
 
   let connected = false;

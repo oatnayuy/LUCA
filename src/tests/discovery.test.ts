@@ -230,9 +230,9 @@ test("failed discovery leaves inputs retriable without affecting memory, duplica
   const f=await fixture({tools:[],timeoutMs:150});
   const text="Project Cypress needs a date";
   const model=new MockLanguageModelV4({doGenerate:async()=>{await Bun.sleep(250);return empty}});
-  const memoryModel=new MockLanguageModelV4({doGenerate:[result({groups:[],ignore:[1],communication:[],defer:[]})]});
+  const memoryModel=new MockLanguageModelV4({doGenerate:[result({limits:[],facts:[],ignore:[1],communication:[],defer:[]})]});
   const memory=createMemoryService({redis:f.redis,prefix:f.options.prefix,model:memoryModel,
-    adapter:()=>({async catalog(){return {topics:[],search:async()=>[]}},async lookup(){return []},async searchNotes(){return []},async save(){}})});
+    adapter:()=>({async catalog(){return {topics:[],search:async()=>[]}},async lookup(){return []},async searchNotes(){return []},async saveFacts(){},async save(){}})});
   try {
     await f.insert(text);
     memory.ingestTurnAsync(f.session,text,"ok");

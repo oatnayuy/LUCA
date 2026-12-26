@@ -1,4 +1,4 @@
-import { memoryKey } from "../memory/scope";
+import { memoryKey, memoryWriteLock } from "../memory/scope";
 import { and, asc, eq, exists, gt, inArray, lt } from "drizzle-orm";
 import type Redis from "ioredis";
 import { generationKeys } from "../gateway/debouncer";
@@ -46,7 +46,7 @@ export async function runIdleCompaction(options: IdleCompactionOptions) {
     if (!await redis.set(key, token, "EX", 120, "NX")) { result.busy++; continue; }
     try {
       const chatKeys = [...Object.values(generationKeys(prefix, session.id)),
-        prefix + ":topics:" + memoryKey(prefix, session) + ":lock"];
+        memoryWriteLock(prefix, memoryKey(prefix, session))];
       const available = async (current: Session) => {
         if (current.updatedAt.getTime() !== session.updatedAt.getTime()) return false;
         return await redis.eval(`

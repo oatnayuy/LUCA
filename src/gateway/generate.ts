@@ -5,6 +5,8 @@ import { appendUserMessage, assemble } from "../context/assembler";
 import { compact } from "../context/compactor";
 import type { Summarize } from "../context/compactor";
 import type { Database, DbTransaction } from "../db";
+import { originalUserText } from "../context/untrusted";
+import { registerMemory } from "../memory/requests";
 import { discoveryTurns, messages, proactiveDeliveries, sessions } from "../db/schema";
 import type { NewMessage, Session } from "../db/schema";
 import { untilAborted } from "../llm/abort";
@@ -13,6 +15,8 @@ import type { ModelV4 } from "../llm/provider";
 import { estimateTokens } from "../llm/tokens";
 import type { TraceParent } from "../llm/telemetry";
 import type { MemoryProvider, MemorySession } from "../memory/interface";
+import type { MemoryPages } from "../memory/pages";
+import { memoryPageTurn } from "../memory/pages/tools";
 import { mergeReplyStyle, readReplyStyle } from "../memory/replyStyle";
 import type { StyleChange } from "../memory/replyStyle";
 import { discoverable } from "../proactive/discovery";
@@ -21,9 +25,10 @@ import type { ProactiveConfig } from "../proactive/config";
 import { controlTools } from "../orchestrator/controlTools";
 import type { TaskDispatch } from "../orchestrator/controlTools";
 import { orchestrate } from "../orchestrator/loop";
+import { sideHistoryTools, type AllowedSideRooms } from "../orchestrator/sideHistory";
 import type { Generation } from "./debouncer";
 import type { Guardrails } from "./guardrails";
-import { recoveredText } from "./streamBuffer";
+import { recoveredText, streamKeys } from "./streamBuffer";
 import type { Terminal } from "./streamBuffer";
 
 export type TurnTiming = {
@@ -36,6 +41,7 @@ export function createGenerator(options: {
   redis: Redis;
   prefix: string;
   memory: MemoryProvider;
+  memoryPages?: MemoryPages;
   models: { primary: ModelV4; fallback: ModelV4 };
   summarize(metadata: Record<string, string>, parent: TraceParent): Summarize;
   threshold: number;
@@ -43,6 +49,7 @@ export function createGenerator(options: {
   dispatch: TaskDispatch;
   guardrails: Guardrails;
   allowPing?: boolean;
+  allowedSideRooms?: AllowedSideRooms;
   sideStyle?: { mode: "turn"; local?: (room: MemorySession) => StyleChange | undefined };
   proactive?: ProactiveConfig;
   onTiming?(timing: TurnTiming): void;
@@ -72,12 +79,32 @@ export function createGenerator(options: {
     }
   }
 
+  // A frozen Main can outlive a correction written in a different room.
+  // Keep only bounded, local cache stamps. A restart or another gateway
+  // simply rechecks the snapshot. Side snapshots retain their style policy.
+  const stamps = new Map<string, { revision: string; digest: number | bigint }>();
+  async function readSnapshot(session: Session) {
+    const { id, userId, scopeType, frozenMemorySnapshot } = session;
+    const revision = scopeType === "main" && memory.getRevision
+      ? await untilAborted(memory.getRevision(session), AbortSignal.timeout(150)).catch(() => undefined)
+      : undefined;
+    const stamp = stamps.get(id);
+    if (frozenMemorySnapshot !== null && stamp && revision === stamp.revision &&
+        Bun.hash(frozenMemorySnapshot) === stamp.digest) return;
+    const text = await memory.getSnapshot(userId, scopeType, { throwOnError: true });
+    if (revision !== undefined) {
+      if (stamps.size >= 1024) stamps.delete(stamps.keys().next().value!);
+      stamps.set(id, { revision, digest: Bun.hash(text) });
+    }
+    return text;
+  }
+
   function warmSnapshot(session: Session) {
     if (refreshSide(session)) return;
-    if (session.frozenMemorySnapshot !== null) return;
+    if (session.frozenMemorySnapshot !== null && (session.scopeType !== "main" || !memory.getRevision)) return;
     let snapshot = bootstraps.get(session.id);
     if (!snapshot) {
-      snapshot = untilAborted(memory.getSnapshot(session.userId, session.scopeType, { throwOnError: true }), AbortSignal.timeout(1600))
+      snapshot = untilAborted(readSnapshot(session), AbortSignal.timeout(1600))
         .catch((error) => {
           console.error("memory_snapshot_unavailable", { sessionId: session.id, error: error?.name });
           return undefined;
@@ -92,9 +119,22 @@ export function createGenerator(options: {
 
   async function generate(job: Generation): Promise<Terminal> {
     const metadata = { generationId: job.id, sessionId: job.sessionId };
+    const { meta } = streamKeys(options.prefix, job.id);
+    const [userId, sessionId, privateFlag] = await options.redis.hmget(meta, "userId", "sessionId", "sideEvidence");
+    if (!userId || sessionId !== job.sessionId) throw new Error("Missing generation owner");
     const observation = startObservation("gateway.turn", { metadata });
     const parent = observation.otelSpan.spanContext();
-    const condition = eq(sessions.id, job.sessionId);
+    const condition = and(eq(sessions.id, job.sessionId), eq(sessions.userId, userId));
+    let sideEvidence = privateFlag === "1";
+
+    async function markSideEvidence() {
+      if (sideEvidence) return;
+      await job.assertOwner();
+      // Set before exposing evidence to inference. A replacement gateway must
+      // never recover an interrupted quotation into durable Main history.
+      await options.redis.hset(meta, "sideEvidence", "1");
+      sideEvidence = true;
+    }
 
     async function write<T>(run: (tx: DbTransaction, session: Session) => Promise<T>) {
       return db.transaction(async (tx) => {
@@ -106,9 +146,13 @@ export function createGenerator(options: {
     }
 
     async function storeReply(reply: NewMessage[] | string, estimatedTokens: number) {
-      return write(async (tx) => {
-        const [user] = await tx.select({ seq: messages.seq }).from(messages).where(eq(messages.id, job.id));
+      return write(async (tx, current) => {
+        const [user] = await tx.select({ content: messages.content, seq: messages.seq, createdAt: messages.createdAt })
+          .from(messages).where(and(eq(messages.id, job.id), eq(messages.sessionId, job.sessionId),
+            eq(messages.role, "user"), eq(messages.status, "done")));
         if (!user) throw new Error("Missing conversation input");
+        // Replies in different rooms can finish out of order. Preserve input time.
+        inputTimestamp = user.createdAt.toISOString();
         const assistants = and(eq(messages.sessionId, job.sessionId),
           eq(messages.role, "assistant"), gt(messages.seq, user.seq));
         // The reply may already be committed if the process exited before the terminal SSE event.
@@ -116,7 +160,11 @@ export function createGenerator(options: {
           .where(and(assistants, isNull(messages.toolCalls))).limit(1);
         if (existing) return existing.status;
         let rows: NewMessage[];
-        if (typeof reply === "string") {
+        if (sideEvidence) {
+          rows = [{ sessionId: job.sessionId, role: "assistant",
+            content: "[Side history lookup. Response available only in the original stream.]",
+            status: typeof reply === "string" ? "interrupted" : "done" }];
+        } else if (typeof reply === "string") {
           const toolSteps = await tx.select({ content: messages.content }).from(messages)
             .where(and(assistants, isNotNull(messages.toolCalls))).orderBy(asc(messages.seq));
           const completedText = toolSteps.map(({ content }) => content ?? "").join("");
@@ -130,12 +178,22 @@ export function createGenerator(options: {
           if (session && options.proactive && discoverable(options.proactive, session) && !job.recovering &&
               !outputBlocked && (typeof reply !== "string" || (job.signal.aborted && emitted.length > 0))) {
             const saved = await insert.returning({ id: messages.id, role: messages.role, calls: messages.toolCalls });
-            const last = saved.findLast(r => r.role === "assistant" && !r.calls);
+            // Discovery can process the user's message without joining a
+            // reply. The Side lookup marker is only for chat history.
+            const last = sideEvidence ? undefined : saved.findLast(r => r.role === "assistant" && !r.calls);
             await tx.insert(discoveryTurns).values({ namespace: options.prefix, sessionId: session.id,
               messageId: job.id, replyId: last?.id }).onConflictDoNothing();
           } else await insert;
         }
         await tx.update(sessions).set({ updatedAt: new Date(), lastEstimatedTokens: estimatedTokens }).where(condition);
+        if (pageTurn?.goal && rows.some(r => r.role === "assistant" && !r.toolCalls && r.status === "done") &&
+            !sideEvidence && !job.recovering && !outputBlocked && typeof reply !== "string") {
+          if (originalUserText(user.content ?? "") !== job.text) throw new Error("Memory source mismatch");
+          await registerMemory(tx, options.prefix, current, job.id, pageTurn.goal, priorReply);
+          registered = true;
+          await job.assertOwner();
+          job.signal.throwIfAborted();
+        }
         return rows[0]?.status;
       });
     }
@@ -147,11 +205,15 @@ export function createGenerator(options: {
     let storedInput = false;
     let outputBlocked = false;
     let explicit = false;
+    let registered = false;
+    let pageTurn: ReturnType<typeof memoryPageTurn> | undefined;
     let priorReply: string | undefined;
+    let inputTimestamp: string | undefined;
 
     try {
       [session] = await db.select().from(sessions).where(condition);
       if (!session) throw new Error("Missing session");
+      const beforeSnapshot = session.frozenMemorySnapshot;
       const snapshot = !job.recovering && !job.signal.aborted ? warmSnapshot(session) : undefined;
       const frozen = snapshot
         ? await untilAborted(snapshot, job.signal).catch(() => undefined)
@@ -159,7 +221,9 @@ export function createGenerator(options: {
 
       const turn = await write(async (tx, current) => {
         const canTarget = await appendUserMessage(tx, current, job.text, new Date(), job.id);
-        if (current.frozenMemorySnapshot !== null || frozen === undefined) return { session: current, canTarget };
+        if (current.frozenMemorySnapshot !== beforeSnapshot || frozen === undefined || frozen === beforeSnapshot) {
+          return { session: current, canTarget };
+        }
         const [updated] = await tx.update(sessions).set({ frozenMemorySnapshot: frozen }).where(condition).returning();
         return { session: updated, canTarget };
       });
@@ -171,7 +235,7 @@ export function createGenerator(options: {
       estimatedTokens = session.lastEstimatedTokens;
 
       if (job.recovering) {
-        emitted = await recoveredText(options.redis, options.prefix, job.id);
+        if (!sideEvidence) emitted = await recoveredText(options.redis, options.prefix, job.id);
         status = await storeReply(emitted, estimatedTokens) ?? "interrupted";
         return status;
       }
@@ -181,8 +245,12 @@ export function createGenerator(options: {
         job.signal.throwIfAborted();
         return run(tx);
       });
+      if (options.memoryPages) pageTurn = memoryPageTurn(options.memoryPages(session));
       const tools = {
-        ...controlTools(db, session, options.dispatch, memory, options.allowPing, guarded, parent, () => { explicit = true; }),
+        ...pageTurn?.tools,
+        ...controlTools(db, session, options.dispatch, memory, options.allowPing, guarded, parent, pageTurn ? undefined : () => { explicit = true; }),
+        ...(session.scopeType === "main" &&
+          sideHistoryTools(db, { userId, sessionId }, markSideEvidence, options.allowedSideRooms)),
         ...(options.proactive && scheduleTools(db, options.prefix, options.proactive, session, job.id, job.text, guarded)),
       };
       const assemblyStart = performance.now();
@@ -234,10 +302,9 @@ export function createGenerator(options: {
         options.onTiming({ id: job.id, claimStarted: job.claimStarted, claimEnded: job.claimEnded,
           contextMs: performance.now() - assemblyStart, beforeTokens, afterTokens: context.estimatedTokens, compacted });
       }
-      const userId = session.userId;
       let persistedRows = 0;
       const rows = await orchestrate(routeStream(options.models.primary, options.models.fallback, metadata, { parentSpanContext: parent }),
-        { ...context, canTarget: turn.canTarget }, session.id, job.signal, async (text) => {
+        { ...context, canTarget: turn.canTarget, sideEvidence: () => sideEvidence }, session.id, job.signal, async (text) => {
           const allowed = await untilAborted(Promise.resolve(options.guardrails.output(text, emitted, userId)), job.signal);
           if (!allowed) {
             outputBlocked = true;
@@ -254,11 +321,12 @@ export function createGenerator(options: {
       if (!reply.length) throw new Error("Model returned an empty reply");
       job.signal.throwIfAborted();
       await storeReply(reply, estimatedTokens);
+      if (registered) job.memoryRequest?.();
       status = "done";
       return status;
     } catch {
       if (!storedInput) throw new Error("Turn could not be stored");
-      emitted = await recoveredText(options.redis, options.prefix, job.id);
+      if (!sideEvidence) emitted = await recoveredText(options.redis, options.prefix, job.id);
       const stored = await storeReply(emitted, estimatedTokens);
       if (stored === "done") {
         status = stored;
@@ -273,7 +341,16 @@ export function createGenerator(options: {
     } finally {
       if (storedInput && session && !job.recovering && !outputBlocked &&
           (status === "done" || (status === "interrupted" && emitted.length > 0))) {
-        memory.ingestTurnAsync(session, job.text, emitted, { messageId: job.id, explicit, ...(priorReply && { priorReply }) });
+        const { id, userId, scopeType } = session;
+        const scope = { id, userId, scopeType };
+        // The user may have stated an independent preference. Never let a
+        // quoted or paraphrased answer become a later turn's priorReply.
+        const noPage = sideEvidence || status !== "done";
+        const goal = registered && !noPage ? pageTurn?.goal : undefined;
+        memory.ingestTurnAsync(scope, job.text, sideEvidence ? "" : emitted, {
+          messageId: job.id, explicit: !!goal || (!noPage && explicit), ...(goal && { goal }),
+          ...(noPage && { noPage: true }), timestamp: inputTimestamp, ...(priorReply !== undefined && { priorReply }),
+        });
       }
       observation.update({ metadata: { ...metadata, status, estimatedTokens, recovered: job.recovering } });
       observation.end();

@@ -31,8 +31,7 @@ export function topicModel(style?: (turn: number, user: string) => object | unde
       return patch ? [{ ...f, text: "Style change", style: patch }] : [];
     });
     return generated({ type: "text", text: JSON.stringify({
-      communication: changes.length ? [{ target: 0, title: "Communication", scope: "Replies", facts: changes }] : [],
-      groups: [{ target: 0, title: "Fixture", scope: "Test", facts }], ignore: [], defer: [],
+      limits: [], communication: changes, facts, ignore: [], defer: [],
     }) });
   } });
 }

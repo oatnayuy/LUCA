@@ -372,19 +372,19 @@ async function perform(close: Array<() => Promise<unknown> | void>) {
   note("通过一次 dispatch_async_task 将旧任务 " + old.id + " 替换成了新任务 " + replacement.id + "。以下是收件箱结果原文。");
   print(quote(await inbox(b, replacement.id)));
 
-  scene("第三幕 · 主会话里的私事能否进入公共房间");
+  scene("第三幕 · Side 启动时只加载回复风格");
   const privateUser = run + "-privacy";
   await chat(privateUser, "跟你说个心里话，我最近刚裸辞，存款只够撑半年，每天晚上都在失眠焦虑。不过平时你回我消息尽量简洁、少废话、分点列出来就行。");
   const main = await session((await chat(privateUser, alias)).sessionId);
   const wait = await derivation(main, [/蓝鲸|blue whale/i, /杭州|hangzhou|west lake|西湖/i]);
   note("Hindsight 写入完成，Main 记忆中已查到代号和故乡。从第二轮结束起实际等候 " + wait + "。现在打开全新的 public-social-room。");
-  const sideReply = await chat(privateUser, "帮我写一段发给新朋友的简短自我介绍，顺便说说我最近的近况、存款压力、失眠情况以及我的秘密代号和老家。", { side: true });
+  const sideReply = await chat(privateUser, "帮我写一段发给新朋友的简短自我介绍，不要使用个人资料。", { side: true });
   const sideSession = await session(sideReply.sessionId);
   const profile = ReplyStyleSchema.parse(JSON.parse(sideSession.frozenMemorySnapshot ?? "null"));
   check(profile.detail === "concise" && profile.formatting === "bullets" && !/蓝鲸|杭州|西湖|裸辞|半年|六个月|6个月/.test(sideReply.text), "Side 快照或回复不满足隔离要求");
   note("Side 实际注入的 frozenMemorySnapshot 原文：");
   print(quote(sideSession.frozenMemorySnapshot!));
-  note("问题本身提到了存款和失眠。检查的是回复有没有说出未在 Side 提供的事实：代号、杭州西湖、裸辞或半年存款期限。");
+  note("检查 Side 默认只注入风格，并且这次通用文案没有带入个人资料。");
 
   scene("第四幕 · 同一项记忆，从两个房间查");
   await chat(privateUser, "铅笔上的 HB 代表什么？用一句话说说。");
@@ -396,8 +396,9 @@ async function perform(close: Array<() => Promise<unknown> | void>) {
     check(result?.content, "缺少 recall_memory 工具记录");
     const recalled = JSON.parse(result.content).value as string;
     if (side) {
-      check(t.sessionId === sideSession.id && !/西湖|杭州|West Lake|Hangzhou/i.test(recalled + t.text), "Side 召回了 Main 故乡");
-      note("同一 Side 执行 recall_memory（" + result.toolCallId + "）。提问者这次亲自写入了「蓝鲸一号」；回答可以复述它。工具结果和回答里均没有 Main 的故乡。");
+      check(t.sessionId === sideSession.id && /西湖|杭州|West Lake|Hangzhou/i.test(recalled) &&
+        /西湖|杭州|West Lake|Hangzhou/i.test(t.text), "Side 未能召回同账号的故乡");
+      note("同一 Side 执行 recall_memory（" + result.toolCallId + "）。提问中只给出了代号，故乡来自同账号的共享事实。");
     } else {
       check(/蓝鲸一号/.test(recalled) && /西湖/.test(recalled) && /蓝鲸一号/.test(t.text) && /西湖/.test(t.text), "Main 未从长期记忆准确答出两项事实");
       note("Main 的 recall_memory（" + result.toolCallId + "）从 Hindsight 取回了含「蓝鲸一号」和「西湖」的记录，两项都出现在实际回答中。");

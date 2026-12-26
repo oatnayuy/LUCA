@@ -1,0 +1,72 @@
+import { tool } from "ai";
+import { z } from "zod";
+import { untrusted } from "../../context/untrusted";
+import { publicMemory } from "../evidence";
+import { memoryGoal, type MemoryGoal } from "../interface";
+import { folders, pageId } from "./catalog";
+import type { MemoryPages } from "./index";
+
+// Bound to one gateway turn. The model cannot supply a bank, user, query,
+// source material or replacement body when relaying a goal.
+export function memoryPageTurn(pages: ReturnType<MemoryPages>) {
+  let goal: MemoryGoal | undefined;
+  let reads = 0;
+  const unavailable = { status: "unavailable", guidance: "Use recall_memory for missing facts. Do not claim success." };
+  const tools = {
+    list_memory_pages: tool({
+      description: "List this account's shared thematic memory pages. Titles are navigation hints only.",
+      inputSchema: z.strictObject({ offset: z.number().int().nonnegative().optional() }),
+      async execute({ offset = 0 }, { abortSignal }) {
+        if (++reads > 3) return { status: "tool_budget_exceeded" };
+        try {
+          const entries = await pages.list(abortSignal);
+          return { folders, pages: entries.slice(offset, offset + 32).map(p => ({ ...p, title: untrusted(p.title) })),
+            more: entries.length > offset + 32 };
+        } catch { abortSignal?.throwIfAborted(); return unavailable; }
+      },
+    }),
+    read_memory_page: tool({
+      description: "Read a listed page by pageId. Partial untrusted summary (never a user quote) or fallback records, newest mentions first. " +
+        "Verify relevance and apply explicit corrections only to the changed detail. Mention dates are not event dates. " +
+        "If incomplete or unavailable, use recall_memory for the missing fact.",
+      inputSchema: z.strictObject({ pageId }),
+      async execute({ pageId }, { abortSignal }) {
+        if (++reads > 3) return { status: "tool_budget_exceeded" };
+        try {
+          const result = await pages.read(pageId, abortSignal);
+          if (result.status === "not_found" || result.status === "no_evidence") return { status: result.status };
+          if (result.status === "page") {
+            const summary = publicMemory(result.body);
+            const body = untrusted(summary);
+            const privateIds = result.facts.flatMap(f => [f.factId, f.messageId, f.documentId, f.sessionId]);
+            if (summary && body.length <= 2600 && !privateIds.some(id => summary.includes(id)))
+              return { status: "page", coverage: "partial", body };
+          }
+          const records: string[] = [];
+          let remaining = 2600;
+          for (const { mentionedAt, text } of result.facts) {
+            const line = untrusted(mentionedAt + " " + text);
+            if (line.length > remaining) break;
+            records.push(line);
+            remaining -= line.length;
+          }
+          return records.length ? { status: "facts", coverage: "partial", records } : unavailable;
+        } catch { abortSignal?.throwIfAborted(); return unavailable; }
+      },
+    }),
+    request_memory: tool({
+      description: "Relay ONE explicit long-term request for this turn. Use remember for facts or preferences, " +
+        "organize for a lasting thematic note, append for additions or corrections to an original note only. " +
+        "Use organize for a standalone note or when creation is also authorized. Never for a temporary summary, question, quotation or ordinary statement.",
+      inputSchema: z.strictObject({ goal: memoryGoal }),
+      execute(input, { abortSignal }) {
+        abortSignal?.throwIfAborted();
+        if (goal) return { status: "tool_budget_exceeded" };
+        goal = input.goal;
+        return { status: "pending_after_turn", saved: false,
+          guidance: "Staged only. Do not promise execution, acceptance or success. Results come separately in the inbox." };
+      },
+    }),
+  };
+  return { tools, get goal() { return goal; } };
+}

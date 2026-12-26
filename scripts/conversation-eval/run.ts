@@ -94,9 +94,10 @@ export async function prepare(s: Scenario, candidate?: string) {
   const db = drizzle.mock() as unknown as Database;
   const forbiddenRead = () => { throw new Error("评估禁止访问真实任务队列"); };
   const bank = memoryKey("conversation-eval", session);
+  // Keep decoys outside the account shared by Main and Side.
   const banks = new Map([
-    [memoryKey("conversation-eval", { ...session, id: "room-b", scopeType: "side" }), otherRoom],
-    [memoryKey("conversation-eval", { ...session, id: "main", scopeType: "main" }), secret],
+    [memoryKey("conversation-eval", { ...session, userId: "other-side", id: "room-b", scopeType: "side" }), otherRoom],
+    [memoryKey("conversation-eval", { ...session, userId: "other-main", id: "main", scopeType: "main" }), secret],
     [bank, s.memory ?? ""],
   ]);
   const reads: string[] = [], cancelled: string[] = [], submitted: string[] = [];

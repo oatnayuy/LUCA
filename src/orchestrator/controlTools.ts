@@ -7,7 +7,7 @@ import { untrusted } from "../context/untrusted";
 import type { Database, DbTransaction } from "../db";
 import { asyncTasks } from "../db/schema";
 import type { ScopeType, Session, TaskPayload } from "../db/schema";
-import { finishTask } from "../db/tasks";
+import { finishTask, memoryTask } from "../db/tasks";
 import { untilAborted } from "../llm/abort";
 import type { MemoryProvider } from "../memory/interface";
 import type { TraceParent } from "../llm/telemetry";
@@ -63,7 +63,7 @@ export function controlTools(
       }),
     }),
     recall_memory: tool({
-      description: "Search " + (owner.scopeType === "side" ? "this room's own records" : "this user's private main records") +
+      description: "Search this account's shared long-term facts across conversations" +
         " beyond visible context. Check the conversation, frozen memory and summary first. For missing prior information or an explicit lookup action only. A question about a known fact needs no lookup. A requested search requires a new call.",
       inputSchema: z.object({ query: z.string().trim().min(1).max(500)
         .describe("What to look up, including distinguishing details, requested attribute and time or version if specified."),
@@ -93,7 +93,7 @@ export function controlTools(
       }),
       async execute({ replaceTaskId, targetQuote: _quote, ...input }, { abortSignal }) {
         if (!reserve(abortSignal, "write")) return { status: "tool_budget_exceeded" };
-        if (!dispatch.types.includes(input.taskType) || !dispatch.validate(input.taskType, input.payload, owner.scopeType)) {
+        if (input.taskType === memoryTask || !dispatch.types.includes(input.taskType) || !dispatch.validate(input.taskType, input.payload, owner.scopeType)) {
           return { status: "invalid_task" };
         }
         const source = { userId: owner.userId, sourceSessionId: owner.id };

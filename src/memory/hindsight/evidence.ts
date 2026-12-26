@@ -32,6 +32,7 @@ export function decodeEvidence(data: unknown, history = false): Evidence[] {
   const priority = (row: z.infer<typeof fact>) => row.tags?.some(t => t.startsWith("weak:")) ? 1 : 0;
   return ranked.sort((a, b) => priority(a) - priority(b)).map(row => ({
     text: row.text, line: line(row), topicIds: row.tags?.filter(tag => topicTag.test(tag)) ?? [],
+    ...(row.type === "world" && !priority(row) && row.mentioned_at && { mentionedAt: Date.parse(row.mentioned_at) }),
     anchors: row.entities ?? [],
     sources: row.type === "observation" ? (row.source_fact_ids ?? []).flatMap(id => {
       const source = source_facts?.[id];

@@ -1,4 +1,4 @@
-import { recallContext } from "../memory/recall";
+import { legacyTopicContext } from "../memory/recall";
 import { expect, test } from "bun:test";
 import { topicBank } from "../memory/hindsight/store";
 import { topicQueue } from "../memory/topicQueue";
@@ -141,12 +141,12 @@ test("on-demand topic reads verify page tags, keep fresh facts and tolerate page
   } });
   try {
     const api = topicBank(server.url.origin, undefined, "bank");
-    const context = await recallContext(api, "note");
+    const context = await legacyTopicContext(api, "note");
     expect(context).toContain("fresh note");
     expect(context).toContain("archived note");
     expect(context).not.toContain("unrelated");
     for (mode of ["offline", "wrong"]) {
-      const fallback = await recallContext(api, "note");
+      const fallback = await legacyTopicContext(api, "note");
       expect(fallback).toContain("fresh note");
       expect(fallback).not.toContain("archived note");
     }
@@ -168,7 +168,7 @@ test("remember_memory prioritizes only the real persisted user turn and cannot b
     await stream.close();
     const rows = await f.rows(sessionId);
     expect(rows.find(r => r.role === "tool")?.content).toContain("pending_after_turn");
-    expect(received).toEqual([{ user: text, messageId: rows[0].id, explicit: true }]);
+    expect(received).toEqual([{ user: text, messageId: rows[0].id, timestamp: rows[0].createdAt.toISOString(), explicit: true }]);
     const blocked = await (await f.post("/chat/stream", { scope: main, text: "remember rejected turn" })).text();
     expect(blocked).toContain("event: interrupted");
     expect(received).toHaveLength(1);
@@ -196,10 +196,10 @@ test("two topics sharing a place do not both load when the question asks about o
   } });
   try {
     const api = topicBank(server.url.origin, undefined, "bank");
-    const justOne = await recallContext(api, "苏州那场比赛的场地在哪里？");
+    const justOne = await legacyTopicContext(api, "苏州那场比赛的场地在哪里？");
     expect(justOne).toContain("东门");
     expect(justOne).not.toContain("南园");
-    const both = await recallContext(api, "苏州比赛和假期出游安排呢？");
+    const both = await legacyTopicContext(api, "苏州比赛和假期出游安排呢？");
     expect(both).toContain("东门");
     expect(both).toContain("南园");
   } finally { await server.stop(true); }
@@ -212,6 +212,7 @@ test("a title change reuses the tagged page, strict facts keep the original sour
   const edits: string[] = [];
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
     const path = new URL(req.url).pathname;
+    if (req.method === "PUT") return Response.json({});
     if (path.endsWith("/tree")) return Response.json({ roots: [{ id: "stable", name: "Before", tags: [own] }] });
     if (path.endsWith("/memories")) {
       writes.push(...(await req.json()).items);

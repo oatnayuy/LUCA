@@ -97,6 +97,22 @@ test("event identity, busy session, quiet hours, local daily limit and muted sou
   } finally { await f.close(); }
 });
 
+test("a background Main decision gets neither Side tools nor Side messages", async () => {
+  const model = new MockLanguageModelV4({ doStream: [action("complete_follow_up", {})] });
+  const f = await setup(model);
+  try {
+    const [side] = await f.db.insert(sessions).values({ userId: f.userId, scopeType: "side", scopeId: "room" }).returning();
+    await f.db.insert(messages).values({ sessionId: side.id, status: "done", role: "assistant", content: "SIDE-ONLY" });
+    const item = await f.create();
+    expect(await runFollowUp(f.runtime, item.id, 0)).toBe("complete");
+    const { prompt, tools } = model.doStreamCalls[0];
+    expect(JSON.stringify(prompt)).not.toContain("SIDE-ONLY");
+    expect(tools?.map(t => t.name)).toContain("recall_memory");
+    expect(tools?.map(t => t.name)).not.toContain("search_side_messages");
+    expect(tools?.map(t => t.name)).not.toContain("read_side_message");
+  } finally { await f.close(); }
+});
+
 test("Side is opt-in, owner-bound, hides Main, preloads assigned skill and keeps local tool calls private", async () => {
   const model = new MockLanguageModelV4({ doStream: [action("count_text", { text: "a" }), notify("count: 1")] });
   const f = await setup(model);

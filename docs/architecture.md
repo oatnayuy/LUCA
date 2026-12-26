@@ -68,22 +68,35 @@ sequenceDiagram
 
 **Reconnection.** A client can [resume a stream](runtime.md#stream-recovery) during generation or after it ends. Redis [retains the stream](../src/gateway/streamBuffer.ts) for 24 hours. Use the same authenticated user and send the last processed event ID in `Last-Event-ID`. A terminal `interrupted` event ends replay at the recorded partial answer.
 
+### Looking up Side messages
+
+Only foreground Main chat exposes [Side transcript tools](../src/orchestrator/sideHistory.ts). For a request about the wording in a Side chat, the model can call `search_side_messages` directly. Ordinary `recall_memory` searches use the account’s shared facts. Side chats, scheduled follow-ups and workers receive no cross-room transcript tools.
+
+The gateway binds the authenticated account to the current Main session. Each search and read checks both against PostgreSQL and limits sources to Side rooms under that account. An embedding can narrow the default set on every gateway with `allowedSideRooms({ userId, sessionId })`, returning permitted Side scope IDs. An empty list denies all rooms. A room filter can only narrow access. Search covers archived and active messages, using the visible user body and completed assistant replies without tool calls. It excludes ledgers, tool steps, interrupted replies, snapshots and summaries.
+
+Each turn allows two literal searches (four recent matches of up to 200 characters each) and two `read_side_message` calls. A read accepts a reference from this turn and returns up to 1,200 characters around the match plus up to 240 from each immediate visible neighbor. Room names and message text are untrusted. After a hit, only transcript lookups remain available.
+
+The original stream and its 24-hour authenticated replay carry the answer. Main stores the user's request and a placeholder for the answer, including after interruption or lease recovery. Lookup calls, results and follow-on tool arguments stay out of history and summaries.
+
+For an otherwise eligible turn with a Side match, memory ingestion receives the original user input with empty assistant text. Follow-up discovery links only the user message, leaving the reply reference null. The ordinary retention and discovery rules still apply to independent statements in that message. Neither path receives the quote, the generated answer or the placeholder. Existing Main context can still help interpret the user's words. A hit also cancels any page change staged earlier in the turn.
+
 ## Memory architecture
 
-The [partition key](../src/memory/scope.ts) selects one Hindsight bank for every write and explicit lookup. The key includes the deployment prefix, user ID, and scope type. Side conversations also include the server's session ID. A user therefore has one main bank and a separate bank for each side conversation.
+The [partition key](../src/memory/scope.ts) binds long-term facts and thematic pages to the deployment prefix and authenticated user ID. Main and Side share that bank. Message history, summaries, pending confirmations and extraction plans stay bound to each server session. See [switching versions](memory.md#switching-versions) for the visibility change.
 
 ```mermaid
 flowchart TB
-    Turn["Eligible turn"] --> Queue["Redis topic queue"]
-    Queue --> Extract["Topic extraction"]
-    Extract -->|Facts and sources| Bank[("Scoped Hindsight bank")]
+    Turn["Eligible turn"] --> Queue["Redis session queue"]
+    Queue --> Extract["Fact extraction"]
+    Extract -->|Facts and sources| Bank[("Account Hindsight bank")]
     Extract -->|Main updates only| Style["Reply preferences in Redis"]
-    Dream["Dreaming worker"] <-->|Optional maintenance| Bank
-    Bank -->|Same scope| Recall["recall_memory"]
+    Bank <-->|Verified sources| Organizer["Memory consumer"]
+    Organizer -->|Create on request or maintain| Pages["Thematic pages"]
+    Bank -->|Same account| Recall["recall_memory"]
     Bank -->|Main only| Main["Main snapshot"]
     Style --> Side["Side snapshot"]
 ```
 
-- **Writes.** After output checks, the gateway queues eligible turns for asynchronous [topic processing](../src/memory/topicQueue.ts). The [memory service](../src/memory/service.ts) saves extracted facts with source references. An explicit request to remember something prioritizes the batch. The fact may still be unavailable on the next turn.
-- **Reads.** A main snapshot draws from the user's main bank. A side snapshot can inherit only [enumerated preferences](../src/memory/replyStyle.ts) for tone, detail, and formatting. Each conversation can also call [`recall_memory`](../src/memory/recall.ts) against its own bank. The session retains its snapshot until [context compaction](../src/context/compactor.ts) refreshes it.
-- **Maintenance.** [Dreaming](memory.md#dreaming) is disabled by default. When enabled, the [worker](../src/workers/dreaming.ts) reviews idle sessions one bank per job. The [maintenance cycle](../src/memory/dreaming/cycle.ts) checks for concurrent chat and pending writes. PostgreSQL and Hindsight commit separately, so a partial run may require [manual recovery](memory.md#manual-runs-and-undo).
+- **Writes.** After output checks, the gateway queues eligible turns for asynchronous [fact extraction](../src/memory/topicQueue.ts). The [memory service](../src/memory/service.ts) saves extracted facts with source references. An explicit request to remember something prioritizes the batch. The fact may still be unavailable on the next turn.
+- **Reads.** A Main snapshot draws from the shared bank and checks its revision on subsequent turns. A side snapshot can inherit only [enumerated preferences](../src/memory/replyStyle.ts) for tone, detail, and formatting. Each conversation can also call [`recall_memory`](../src/memory/recall.ts) against the shared bank. [Thematic pages](memory.md#thematic-pages) have separate tools that check live source records.
+- **Maintenance.** Legacy tagged plans keep their original partitions. Keep optional maintenance disabled for this transition.

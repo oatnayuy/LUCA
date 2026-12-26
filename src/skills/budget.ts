@@ -26,7 +26,7 @@ export function runBudget(limits: Limits) {
             return Object.fromEntries(Object.keys(value).sort().map(k => [k, value[k]]));
           });
           const count = seen.get(key) ?? 0;
-          const mutation = name === "remember_memory" || name === "dispatch_async_task" || name === "cancel_async_task";
+          const mutation = name === "request_memory" || name === "remember_memory" || name === "dispatch_async_task" || name === "cancel_async_task";
           if (calls >= limits.calls || count >= (mutation ? 1 : 2)) return { status: "tool_budget_exceeded" };
           seen.set(key, count + 1);
           calls++;

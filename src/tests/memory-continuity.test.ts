@@ -4,7 +4,7 @@ import { dreamConfig } from "../memory/dreaming/config";
 import { compile, propose } from "../memory/dreaming/plan";
 import { packSources } from "../memory/dreaming/sources";
 import { topicBank } from "../memory/hindsight/store";
-import { recallContext } from "../memory/recall";
+import { legacyTopicContext } from "../memory/recall";
 import { decideTopics, shortlist } from "../memory/topics";
 import { generated, MockLanguageModelV4 } from "./model";
 
@@ -99,7 +99,7 @@ test("recall follows the named subject to a fresh sibling page and rejects forei
   } });
   try {
     const bank = topicBank(server.url.origin, undefined, "test");
-    const read = () => recallContext(bank, "银叶春游的集合点和路线怎么样？");
+    const read = () => legacyTopicContext(bank, "银叶春游的集合点和路线怎么样？");
     const result = await read();
     expect(new Set(tags[0])).toEqual(new Set([a.id, b.id]));
     expect(result).toContain("经北门");

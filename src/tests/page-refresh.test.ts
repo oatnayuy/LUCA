@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { topicBank } from "../memory/hindsight/store";
-import { recallContext } from "../memory/recall";
+import { legacyTopicContext } from "../memory/recall";
 import { topicQueue } from "../memory/topicQueue";
 import { decideTopics } from "../memory/topics";
 import type { Turn } from "../memory/topics";
@@ -32,16 +32,16 @@ test("a stale note is replaced by scoped live facts even without Dreaming", asyn
   } });
   try {
     const api = topicBank(server.url.origin, undefined, "test");
-    const text = await recallContext(api, "安排");
+    const text = await legacyTopicContext(api, "安排");
     expect(text).toContain("新安排");
     expect(text).not.toMatch(/旧正文|旧值|外部内容/);
     expect(trees).toBe(1);
     offline = true;
-    expect(await recallContext(api, "安排")).toBe("检索依据");
+    expect(await legacyTopicContext(api, "安排")).toBe("检索依据");
     expect(reads).toBe(0);
     page.body = "同步后的正文";
     page.is_stale = false;
-    expect(await recallContext(api, "安排")).toContain("同步后的正文");
+    expect(await legacyTopicContext(api, "安排")).toContain("同步后的正文");
   } finally { await server.stop(true); }
 });
 

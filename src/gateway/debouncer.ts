@@ -79,6 +79,7 @@ export type Generation = {
   recovering: boolean;
   signal: AbortSignal;
   assertOwner(): Promise<void>;
+  memoryRequest?: () => void;
   delta(text: string): Promise<void>;
 };
 
@@ -113,7 +114,9 @@ export function createDebouncer(redis: Redis, prefix: string, generate: (job: Ge
       if (!result) return;
       const [id, recovering, parts] = result;
       const { meta, stream } = streamKeys(prefix, id);
+      let accepted = false;
       const terminal = await generate({
+        memoryRequest() { accepted = true; },
         claimStarted, claimEnded: performance.now(),
         id, sessionId, text: parts.join("\n"), recovering: Boolean(recovering), signal: controller.signal,
         async assertOwner() {
@@ -126,7 +129,8 @@ export function createDebouncer(redis: Redis, prefix: string, generate: (job: Ge
         },
       });
       await redis.eval(release, 6, leaseKey, stream, meta, processingKey, batchPrefix + id, running,
-        token, terminal, JSON.stringify({ generationId: id, status: terminal }), sessionId, replaySeconds);
+        token, terminal, JSON.stringify({ generationId: id, status: terminal,
+          ...(accepted && terminal === "done" ? { memory: { id, status: "accepted" } } : {}) }), sessionId, replaySeconds);
     } catch {
       // Leave the batch in Redis. An expired lease is recovered without rerunning model tools.
       console.error("generation_lease_failed", { sessionId });

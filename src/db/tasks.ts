@@ -1,12 +1,13 @@
-import { and, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
+import { and, eq, ne, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import type { Database, DbTransaction } from ".";
 import { asyncTasks, followUps, inboxEvents } from "./schema";
 
 // BullMQ locks belong to one queue. The database claim is shared across queues.
+export const memoryTask = "internal_memory";
 export const taskLeaseMs = 90_000;
 export function claimableTask() {
-  return or(eq(asyncTasks.status, "pending"), and(eq(asyncTasks.status, "running"),
-    lt(asyncTasks.updatedAt, sql`now() - ${taskLeaseMs} * interval '1 millisecond'`)));
+  return and(ne(asyncTasks.taskType, memoryTask), or(eq(asyncTasks.status, "pending"), and(eq(asyncTasks.status, "running"),
+    lt(asyncTasks.updatedAt, sql`now() - ${taskLeaseMs} * interval '1 millisecond'`))));
 }
 
 type Outcome =
@@ -24,6 +25,7 @@ export async function finishTask(
     const [updated] = await tx.update(asyncTasks).set({ ...outcome, updatedAt: new Date() })
       .where(and(
         eq(asyncTasks.id, task.id),
+        outcome.status === "cancelled" ? ne(asyncTasks.taskType, memoryTask) : undefined,
         claimedAt && eq(asyncTasks.updatedAt, claimedAt),
         task.followUpId ? eq(asyncTasks.followUpId, task.followUpId) : isNull(asyncTasks.followUpId),
         eq(asyncTasks.userId, task.userId),

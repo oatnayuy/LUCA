@@ -95,7 +95,7 @@ async function fixture() {
     { partition, messageId: ignored.id, topics: [] }]);
   const edits: Change[] = [];
   const adapter: MemoryAdapter = key => ({
-    async catalog() { throw new Error("unexpected"); }, async save() {}, async lookup() { return []; }, async searchNotes() { return []; },
+    async catalog() { throw new Error("unexpected"); }, async saveFacts() {}, async save() {}, async lookup() { return []; }, async searchNotes() { return []; },
     maintenance: {
       async inspect() { expect(key).toBe(partition); return { topics: review.topics, facts: review.facts }; },
       async body() { return ""; }, async apply(c) { edits.push(c); }, async refresh() {}, async settle() {},

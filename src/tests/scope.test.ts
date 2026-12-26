@@ -12,7 +12,7 @@ const topicStore = testTopicStore();
 const profile = JSON.stringify({ tone: "neutral", detail: "concise", formatting: "bullets" });
 const scope = { id: "main", userId: "fixture", scopeType: "main" as const };
 
-test("Hindsight exposes private memory only to Main and isolates each Side's history", async () => {
+test("same-account recall is shared while chat history and initial Side style stay local", async () => {
   const privateFact = "[PRIVATE] confidential-example-441";
   const unsafeSide = "side-A-only private room text";
   const prefix = crypto.randomUUID();
@@ -71,13 +71,17 @@ test("Hindsight exposes private memory only to Main and isolates each Side's his
     expect(sideCPrompt).not.toContain("bullets");
     const mainBank = hindsightBank(prefix, session);
     expect(reads).toEqual([mainBank]);
-    expect(writes.get(mainBank)).toEqual(["Style change", privateFact, "Main conversation"]);
+    const expected = ["Style change", privateFact, "Main conversation", unsafeSide, "Side B input", "Side C input"];
+    expect(writes.get(mainBank)).toEqual(expected);
+    expect(writes.size).toBe(1);
     expect(extraction.doGenerateCalls).toHaveLength(5);
     for (const [id, text] of [[sideA, unsafeSide], [sideB, "Side B input"], [sideC, "Side C input"]]) {
       const side = { id, userId: fixture.userId, scopeType: "side" as const };
-      expect(writes.get(hindsightBank(prefix, side))).toEqual([text]);
-      expect(await memory.recall(side, "history")).toBe(text);
+      expect(hindsightBank(prefix, side)).toBe(mainBank);
+      expect(await memory.recall(side, "history")).toBe(expected.join("\n"));
+      expect((await fixture.rows(id)).filter(row => row.role === "user").map(row => row.content)).toEqual([expect.stringContaining(text)]);
     }
+    expect(await memory.recall({ ...session, userId: "unrelated" }, "history")).toBe("");
     expect((await fixture.db.select().from(sessions).where(eq(sessions.userId, fixture.userId)))).toHaveLength(4);
   } finally {
     await fixture.close();

@@ -5,7 +5,7 @@
 [![Bun 1.4 or later](https://img.shields.io/badge/Bun-1.4%2B-171717)](https://bun.sh/)
 [![MIT License](https://img.shields.io/badge/license-MIT-287653)](LICENSE)
 
-LUCA is a TypeScript backend for conversational AI agents. It provides resumable response streams, long-term memory scoped to each conversation, and background tasks that can outlast a client connection.
+LUCA is a TypeScript backend for conversational AI agents. It provides resumable response streams, account-wide long-term memory with separate conversation histories, and background tasks that can outlast a client connection.
 
 A user can request a document review, continue chatting, and close the application before the review finishes. LUCA saves the result and its inbox notification in a single PostgreSQL transaction. When the user returns, the client can retrieve the review without resubmitting the document.
 
@@ -22,9 +22,9 @@ bun install --frozen-lockfile
 bun run demo
 ```
 
-The demo queues a schedule review and asks who approves releases. Only the main conversation has that information. While the client is disconnected, the worker verifies the line count. On return, the client reads and acknowledges the review.
+The demo queues a schedule review and asks who approves releases. Main and Side can recall the same answer. A different account has no evidence. While the client is disconnected, the worker verifies the line count. On return, the client reads and acknowledges the review.
 
-![Terminal recording of the offline demo. The side conversation lacks the approval contact. The worker verifies two lines and the returning client reads the scheduling conflict.](docs/assets/demo.gif)
+[Earlier terminal recording](docs/assets/demo.gif) shows the former per-room memory behavior. Run the demo above for the current account boundary.
 
 The [demo](scripts/demo.ts) runs LUCA's orchestration loop, skill validation, memory key selection, and worker completion checks. It scripts the model and client and keeps the queue, memory banks, and inbox in memory. The recording includes pauses for readability. See the [HTTP walkthrough](docs/walkthrough.md) for responses captured with the gateway, PostgreSQL, Redis, and BullMQ.
 
@@ -62,7 +62,7 @@ See the [conversation lifecycle](docs/architecture.md#conversation-lifecycle) fo
 | Capability | Behavior |
 | --- | --- |
 | Resumable streaming | The gateway streams Server-Sent Events (SSE). Redis retains each response for 24 hours so a client can reconnect from its last event ID. |
-| Conversation memory | Each user has one main conversation and can open multiple side conversations. Each conversation has its own Hindsight memory bank. Only selected reply preferences carry over from the main conversation to side conversations. |
+| Conversation memory | Each user has one main conversation and can open multiple side conversations. One Hindsight bank per deployment and account holds shared facts and explicitly organized pages. Histories and summaries stay separate. Only Main can look up original Side wording on demand. [Review the upgrade boundary before switching](docs/memory.md#switching-versions). |
 | Tool execution | The model loads skills on demand. The runtime limits model steps and tool calls, validates task inputs, and checks required tool results before accepting a worker response. |
 | Background tasks | PostgreSQL holds task state and inbox events. The worker checks for missed queue submissions and can reclaim tasks after a lease expires. |
 | Follow-ups | Users can schedule reminders in the main conversation. Applications can also submit events or enable policy-based follow-ups. |
@@ -158,7 +158,7 @@ The [benchmark report](BENCHMARKS.md) covers a historical v2 run, including retr
 | [Docker deployment](docs/deployment.md) | Single-host installation, credentials, upgrades, and troubleshooting |
 | [Runtime configuration](docs/runtime.md) | Provider settings, upgrades, stream recovery, and task delivery |
 | [Skills and workers](docs/skills.md) | Built-in skills, task payloads, and completion checks |
-| [Long-term memory](docs/memory.md) | Topic extraction, retrieval, and scheduled maintenance |
+| [Long-term memory](docs/memory.md) | Fact extraction, thematic pages, retrieval and upgrade boundaries |
 | [Follow-ups](docs/follow-ups.md) | Reminders, application events, and discovery policies |
 | [Evaluation](docs/evaluation.md) | Test environments, live runs, and report interpretation |
 

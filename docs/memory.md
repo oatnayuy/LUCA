@@ -1,14 +1,14 @@
 # Long-term memory and maintenance
 
-LUCA groups durable facts by topic. The [memory service](../src/memory/service.ts) selects a partition for each request, the [recall policy](../src/memory/recall.ts) selects evidence, and the [Hindsight adapter](../src/memory/hindsight/store.ts) implements the [storage interface](../src/memory/store.ts). The same partition applies to fact searches and subsequent page reads.
+LUCA saves each durable fact independently. The [memory service](../src/memory/service.ts) selects a partition for each request, the [recall policy](../src/memory/recall.ts) selects evidence, and the [Hindsight adapter](../src/memory/hindsight/store.ts) implements the [storage interface](../src/memory/store.ts). The same partition applies to fact searches and subsequent page reads.
 
 ## Conversation boundaries
 
-Each user has one main memory bank. Each side session has its own bank. The server derives the [partition key](../src/memory/scope.ts) from the deployment prefix, user, scope, and, for a side conversation, the session ID.
+One [bank key](../src/memory/scope.ts) covers Main and Side for the same deployment prefix and authenticated user. Account changes or different deployment prefixes select different banks. A Side chat belongs to its account and is unsuitable for a separate viewer. Messages, summaries, reply references, pending confirmations, batches and retry plans remain session-specific. Only foreground Main can [request original Side wording](architecture.md#looking-up-side-messages).
 
-A side session can inherit three [reply preferences](../src/memory/replyStyle.ts) from the main conversation through its initial snapshot. These fields contain enumerated values for tone, level of detail, and formatting. Topic titles and free text stay in the originating bank. Only a successful main memory batch can update the shared preferences. Omitted fields retain their values, and explicit withdrawals reset them to `unspecified`.
+A side session can inherit three [reply preferences](../src/memory/replyStyle.ts) from the main conversation through its initial snapshot. These fields contain enumerated values for tone, level of detail, and formatting. Only a successful main memory batch can update the shared preferences. Omitted fields retain their values, and explicit withdrawals reset them to `unspecified`.
 
-Existing banks and queued batches retain their identifiers across upgrades. LUCA no longer reads legacy profile keys. New side sessions receive an empty snapshot until the main conversation publishes preferences. By default, existing sessions retain their snapshot until context compaction refreshes it.
+Main checks the bank revision before reusing a frozen snapshot. Side starts with style alone, even though it can search the shared facts on demand. The extractor excludes local reply instructions from shared communication preferences.
 
 Set `SIDE_STYLE_REFRESH=turn` on all gateways to read the published reply style once per Side generation. This replaces the shared defaults in that turn's prompt only. An empty, invalid, failed or timed-out read (250 ms) supplies no shared style. Only changes already published when the gateway reads the style are visible. Compaction still takes its own snapshot. Switching back to `frozen` or unsetting the option can restore a previous snapshot until compaction.
 
@@ -16,26 +16,52 @@ When embedding `createGateway`, pass `sideStyle: { mode: "turn", local }` to pro
 
 ## How a turn becomes a memory
 
-1. After output checks, the gateway queues eligible turns in Redis. A batch becomes due after five turns or 45 seconds from the first turn. The gateway checks every two seconds. An explicit request to remember something triggers `remember_memory()`, which prioritizes the batch. Its receipt confirms only that the request is pending.
-2. The [topic queue](../src/memory/topicQueue.ts) serializes writes within each bank. The [classifier](../src/memory/topics.ts) uses `LLM_GATE_MODEL`, which defaults to the primary model. It considers up to 12 topics, giving priority to names mentioned in the turn, recently used topics, page search results, and keyword matches. It can assign several topics, ignore a turn, or defer an ambiguous reference for one more batch.
-3. The adapter stores extracted facts, entities, topic metadata, and source references with timestamps in Hindsight. It sets the bank's extraction mode to `chunks` because LUCA has already extracted the facts. Communication preferences and other facts use separate topic categories. Renaming a topic preserves its ID. Hindsight builds and refreshes topic pages asynchronously.
+1. After output checks, the gateway queues eligible turns in Redis. A batch becomes due after five turns or 45 seconds from the first turn. The gateway checks every two seconds. The foreground agent can relay one explicit request with `request_memory({goal})`. It stages the goal and prioritizes this batch only after a normal, authorized reply.
+2. The [queue](../src/memory/topicQueue.ts) batches each session separately and takes a shared bank lease. The [extractor](../src/memory/topics.ts) uses `LLM_GATE_MODEL`, which defaults to the primary model. It can retain multiple independent claims, distinguish reply preferences, ignore a turn or defer a reference for one more batch.
+3. The adapter sets `retain_extraction_mode=chunks` and writes each retained claim without a topic assignment, tag, directory read or page mutation. The document ID combines the source message ID and the claim's ordinal within it. Metadata retains the message and session IDs. The timestamp comes from the original user message, even if another room finishes first.
 
 If storage fails, the queue retains the pending batch and its validated plan for retry. Redis keeps the previous two turns and unresolved references for 24 hours and deduplicates message IDs for seven days.
 
 When embedding the service, call `memory.startTopicProcessing()` and keep the returned stop function. Use `await memory.flush(session)` to request immediate processing for one bank. On shutdown, stop polling and call `await memory.drain()` to wait for local work.
+
+The extractor marks temporary and no-retention scopes before considering durable claims. A restricted turn cannot be deferred, become reference history or initiate page maintenance. For mixed turns only separately allowed, verbatim user clauses are eligible. This controls new long-term extraction, not chat transcripts or deletion of previously saved records. Detection still depends on the model. Finish pending plans before upgrading, since partially committed writes use their saved decision.
 
 ## Recall and snapshots
 
 | Read path | Time limit | Hindsight candidate budget | Evidence |
 | --- | --- | --- | --- |
 | Main snapshot | 1.5 seconds | 900 tokens | Selected records without linked source expansion |
-| `recall_memory({ query })` | 3 seconds | 4,096 tokens | Up to 2,000 characters, including any page excerpts and linked facts |
+| `recall_memory({ query })` | 3 seconds | 4,096 tokens | Up to 2,000 characters, including linked facts |
 
-The first lookup favors consolidated observations. A second lookup removes that preference. LUCA checks source links before adding up to three supporting facts. It can also read excerpts from two relevant pages and check recent evidence from up to three explicitly named topics. If pages are unavailable, recall can still return facts. Only an explicit request for earlier values or changes should use `recall_memory({ query, includeHistory: true })`.
+The first lookup favors consolidated observations. A second lookup removes that preference. LUCA checks source links before adding up to three supporting facts. Ordinary recall reads tagged and untagged records directly, including when pages are unavailable. Within the selected window, dated source facts appear newest first. A prior value can remain valid alongside an explicit correction. Check the changed field and keep other constraints. Only an explicit request for earlier values or changes should use `recall_memory({ query, includeHistory: true })`.
 
-The [chat tools](../src/orchestrator/controlTools.ts) share two reads per turn between recall and task status. Dispatch, cancellation, and priority memory requests share two writes. If the first step consists entirely of empty recall results, the orchestrator returns a short response explaining that it could not verify the requested information.
+The [chat tools](../src/orchestrator/controlTools.ts) share two reads per turn between recall and task status. Dispatch and cancellation share two writes. The relay has a separate one-call limit. Empty lookup results leave the next step available for mixed requests. Embedders without pages retain the legacy priority-only tool and empty lookup behavior.
+
+## Thematic pages
+
+`list_memory_pages` and `read_memory_page` use the current account's directory. Only direct, untagged children of the supported top-level folders are eligible. After the organizer checks accuracy and rereads the native page, Redis stores a per-page digest bound to its identity, generation, native watermark, body and verified citations. The bank revision still protects snapshots, in-flight reads and out-of-order work. A later revision alone does not expire a page.
+
+New pages request delta mode. Hindsight 1.3.2 creates the first full document and runs its configured mode on an empty refresh request. LUCA permits that path only for a checked predecessor with strictly newer incoming facts. Otherwise it requests full when a refresh is needed. Reads resolve the page through the account tree and read its backing model once. Basic directory views skip the native batch stale calculation. Live recall, batched citation checks and semantic review still apply.
+
+The conservative v5 guard compares a complete world digest under the bank lease, in pages of up to 1,000 rows ordered by updated_at and ID. There is no fixed total-row cutoff. The request deadline, available memory and time still bound large banks. Missing rows, duplicates, inconsistent totals and broken citations prevent delivery. An advance requires an exact predecessor and an explicit unaffected decision. Earlier receipts are ignored. The current Hindsight API exposes separate reads, so concurrent external mutations can still race the checks. Use a dedicated bank and serialized writers.
+
+The tool returns an escaped partial summary, never a user quote. If verification fails or the summary is oversized, it falls back to verified dated records when available. Use `recall_memory` for missing information or a page outage.
+
+The foreground agent can relay `remember`, `organize` or `append`. Temporary summaries stay in chat. A blocked, interrupted or recovered turn grants no new authority. A Side transcript hit revokes an earlier staged goal and disables page maintenance for that turn. The normal reply transaction registers the request under its source message ID. The SSE `done.memory` field indicates acceptance only. The internal task cannot be dispatched, replaced or cancelled through generic task tools.
+
+The existing memory consumer recovers missed enqueues from PostgreSQL. A successful Redis batch atomically appends separate page work, including an explicit request with zero new facts. The organizer uses the gate model and verified shared facts to select a subject in the five folders. A catalog over 64 pages requires a separate review. Only `organize` can allocate a page. An unmatched append requires clarification. Ordinary new facts can update a related existing page without creating or notifying.
+
+The consumer checkpoints the target and required sources before submission. It releases the bank lease between checks. After a lost response it checks the tree and evidence without blindly resubmitting. A page result requires a current native body and matching citations, plus a gate-model review of coverage and corrections. This review is fallible. The account's `/tasks` endpoint shows pending work and its source session. Read `resultSummary` in `/inbox` for the separate fact and page outcomes. A completed request can return a clarification or an unconfirmed result. Acknowledge its ID through `/inbox/ack`.
+
+## Switching versions
+
+1. Stop accepting new work, drain old writers and take consistent PostgreSQL, Redis and Hindsight backups. Keep the deployment prefix stable. Avoid mixed writers. Old Main facts become searchable from Side. The former private Side banks remain separate, with no automatic migration or fallback. Old in-flight tagged plans replay in their original banks.
+2. Check the legacy `:topics:due` index, the new `:topics:sessions:due` index, bank session sets, pending plans, leases, `:topics:pages:due`, per-bank `:pages` lists, running `internal_memory` rows and native operations. Leave optional legacy maintenance disabled. The old topic classifiers and root-page readers are compatibility utilities.
+3. Before rollback stop new traffic and drain all new queues using this version. Old code cannot consume the new session queues. Keep any unresolved plans intact for recovery. Reverting code restores the old Side bank selection but cannot undo shared writes, quoted responses already delivered or persisted summaries. Restoring pre-switch visibility requires a separately reviewed data recovery plan.
 
 ## Dreaming
+
+The following settings describe the legacy tagged path. Leave it disabled for shared facts and explicit pages.
 
 Dreaming is optional background maintenance. Run `bun run db:migrate` and give the gateway and worker the same `DREAMING_CONFIG`. The following example enables the default schedules for main conversations.
 

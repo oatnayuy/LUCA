@@ -88,6 +88,7 @@ async function measureDiscovery(enabled: boolean) {
     adapter: () => ({
       async catalog() { return { topics: [], search: async () => [] }; },
       async lookup() { return []; }, async searchNotes() { return []; },
+      async saveFacts(rows) { facts += rows.length; },
       async save(groups) { facts += groups.reduce((total, group) => total + group.facts.length, 0); },
     }),
   });

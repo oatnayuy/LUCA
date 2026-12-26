@@ -7,7 +7,7 @@ import { measureGeneration } from "../llm/provider";
 import type { ModelV4 } from "../llm/provider";
 import type { DreamConfig, Mode } from "../memory/dreaming/config";
 import { runMemoryDream } from "../memory/dreaming/cycle";
-import { memoryKey } from "../memory/scope";
+import { legacyMemoryKey } from "../memory/scope";
 import type { MemoryAdapter } from "../memory/store";
 
 type Options = {
@@ -50,7 +50,7 @@ export function startDreamWorker(options: Options) {
         lt(sessions.updatedAt, new Date(Date.now() - config[mode].idleMinutes * 60_000)),
         mode === "daily" ? or(eq(dreamSources.reviewed, false), unfinished) : undefined));
     for (const row of rows) {
-      if (row.partition !== memoryKey(prefix, row)) continue;
+      if (row.partition !== legacyMemoryKey(prefix, row)) continue;
       await queue.add(mode, { mode, sessionId: row.id }, { jobId: mode + "-" + row.id });
     }
   }

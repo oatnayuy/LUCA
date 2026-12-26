@@ -3,11 +3,12 @@ import type Redis from "ioredis";
 import { untilAborted } from "../llm/abort";
 import type { MemoryProvider, MemorySession } from "./interface";
 import { readReplyStyle } from "./replyStyle";
-import { memoryKey, replyStyleKey } from "./scope";
+import { legacyMemoryKey, memoryKey, replyStyleKey } from "./scope";
 import { recallContext, snapshot } from "./recall";
 import { publicMemory } from "./evidence";
-import { decideTopics, shortlist } from "./topics";
-import type { MemoryAdapter } from "./store";
+import { extractFacts } from "./topics";
+import type { FactWrite, MemoryAdapter } from "./store";
+import { memoryOrganizer, type OrganizerConfig } from "./pages/organizer";
 import { topicQueue } from "./topicQueue";
 import type { QueueOptions } from "./topicQueue";
 
@@ -15,38 +16,46 @@ export type MemoryOptions = {
   adapter: MemoryAdapter;
   prefix: string;
   redis: Pick<Redis, "get" | "eval">;
-  topics?: QueueOptions;
+  topics?: Omit<QueueOptions, "organizer">;
+  organizer?: OrganizerConfig;
   model: LanguageModel;
 };
 
-export function createMemoryService({ adapter, prefix, redis, model, topics }: MemoryOptions) {
+// Never pass the original dialogue, assistant response or projection to storage.
+function forStorage({ text, entities, source: { id, sessionId, timestamp } }: FactWrite): FactWrite {
+  return { text, entities, source: { id, sessionId, timestamp } };
+}
+
+export function createMemoryService({ adapter, prefix, redis, model, topics, organizer }: MemoryOptions) {
   const store = (scope: MemorySession) => adapter(memoryKey(prefix, scope));
   const queue = topicQueue(redis, prefix, partition => {
     const storage = adapter(partition);
     return {
       reconcile: storage.reconcile,
-      async plan(turns, history) {
-        const catalog = await storage.catalog();
-        const candidates = await shortlist(catalog.topics, history.recent, turns, q => catalog.search(q));
-        return decideTopics(model, turns, history.previous, candidates, history.deferred.length);
+      plan(turns, history) {
+        return extractFacts(model, turns, history.previous, history.deferred.length);
       },
-      async save({ groups }) {
-        if (!groups.length) return;
-        await storage.save(groups.map(({ id, title, scope, facts }) => ({
-          id, title, scope,
-          facts: facts.map(({ text, entities, source: { id, sessionId, timestamp } }) => ({
-            text, entities, source: { id, sessionId, timestamp },
-          })),
+      async save({ facts, groups }) {
+        if (facts !== undefined) {
+          if (facts.length) await storage.saveFacts(facts.map(forStorage));
+          return;
+        }
+        if (groups.length) await storage.save(groups.map(({ id, title, scope, facts }) => ({
+          id, title, scope, facts: facts.map(forStorage),
         })));
       },
     };
-  }, topics);
+  }, { ...topics, organizer: organizer && memoryOrganizer(organizer, prefix, redis, model,
+    (...args) => memory.ingestTurnAsync(...args)) });
 
   const memory: MemoryProvider = {
     async recall(scope, query, history, expand) {
       try {
         return publicMemory(await recallContext(store(scope), query, history, expand));
       } catch { return ""; }
+    },
+    async getRevision(scope) {
+      return await redis.get(prefix + ":topics:" + memoryKey(prefix, scope) + ":revision") ?? "0";
     },
     async getSnapshot(userId, scopeType, options) {
       try {
@@ -64,9 +73,11 @@ export function createMemoryService({ adapter, prefix, redis, model, topics }: M
       const key = memoryKey(prefix, scope);
       queue.enqueue(key, {
         id: source?.messageId ?? crypto.randomUUID(), sessionId: scope.id, scopeType: scope.scopeType,
-        timestamp: new Date().toISOString(), ...(source?.priorReply && { priorReply: source.priorReply }),
+        timestamp: source?.timestamp ?? new Date().toISOString(), ...(source?.priorReply !== undefined && { priorReply: source.priorReply }),
+        ...(source?.goal && { goal: source.goal }), ...(source?.noPage && { noPage: true }),
+        ...(userText.length > 8000 && { truncated: true }),
         user: userText.slice(0, 8000), assistant: assistantText.slice(0, 2000), explicit: source?.explicit ?? false,
-      });
+      }, legacyMemoryKey(prefix, scope));
     },
     async flush(scope) { await queue.flush(memoryKey(prefix, scope)); },
   };

@@ -8,14 +8,15 @@ const topicStore = testTopicStore();
 
 const main = { userId: "a", id: "main", scopeType: "main" } as const;
 const side = { ...main, id: "room", scopeType: "side" } as const;
-const other = { ...side, id: "other" };
+const other = { ...side, id: "other", userId: "b" };
 
 test("Hindsight resolves ownership server-side and never fetches Main for a Side snapshot", async () => {
   const prefix = "test";
   const bank = hindsightBank(prefix, main);
   expect(hindsightBank(prefix, { ...main, id: "rotated" })).toBe(bank);
-  expect(new Set([bank, hindsightBank(prefix, side), hindsightBank(prefix, other),
-    hindsightBank("else", main), hindsightBank(prefix, { ...side, userId: "b" })]).size).toBe(5);
+  expect(hindsightBank(prefix, side)).toBe(bank);
+  expect(hindsightBank(prefix, { ...side, id: "room2" })).toBe(bank);
+  expect(new Set([bank, hindsightBank(prefix, other), hindsightBank("else", main)]).size).toBe(3);
   let profile = '{"tone":"formal","detail":"concise","formatting":"bullets"}';
   const paths: string[] = [];
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
@@ -32,9 +33,10 @@ test("Hindsight resolves ownership server-side and never fetches Main for a Side
     profile = '{"tone":"formal","detail":"concise","formatting":"bullets","secret":"private"}';
     expect(await memory.getSnapshot("a", "side")).toBe("");
     expect(paths.length).toBe(0);
-    expect((await memory.recall(side, "private")).startsWith("local")).toBe(true);
+    expect((await memory.recall(side, "private")).startsWith("private")).toBe(true);
     expect(await memory.recall(other, "local")).toBe("");
-    expect(paths.every(path => !path.includes(bank))).toBe(true);
+    expect(paths[0]).toContain(bank);
+    expect(paths[1]).not.toContain(bank);
     expect((await memory.getSnapshot("a", "main")).startsWith("private")).toBe(true);
     expect((await memory.recall(main, "private")).length).toBe(2000);
   } finally { await server.stop(true); }

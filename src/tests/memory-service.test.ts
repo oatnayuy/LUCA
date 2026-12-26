@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
-import { memoryKey, replyStyleKey } from "../memory/scope";
+import { legacyMemoryKey, memoryKey, replyStyleKey } from "../memory/scope";
 import { createMemoryService } from "../memory/service";
-import type { MemoryAdapter, MemoryStore, TopicWrite } from "../memory/store";
+import type { FactWrite, MemoryAdapter, MemoryStore, TopicWrite } from "../memory/store";
 import { testTopicStore, topicModel } from "./topicFixture";
 
 const main = { userId: "owner", scopeType: "main", id: "main" } as const;
@@ -17,7 +17,7 @@ function service(prefix: string, adapter: MemoryAdapter) {
 function store(overrides: Partial<MemoryStore>): MemoryStore {
   return {
     async catalog() { return { topics: [], search: async () => [] }; },
-    async save() {}, async lookup() { return []; }, async searchNotes() { return []; },
+    async saveFacts() {}, async save() {}, async lookup() { return []; }, async searchNotes() { return []; },
     ...overrides,
   };
 }
@@ -46,7 +46,9 @@ test("memory policy binds each lookup to a single partition and never opens stor
   expect(await memory.recall(side, "test")).toBe("recall");
   expect(await memory.recall({ ...side, id: "another" }, "unavailable")).toBe("");
   expect(calls[0]).toBe(calls[1]);
-  expect(new Set(calls).size).toBe(3);
+  expect(new Set(calls).size).toBe(1);
+  await memory.recall({ ...side, userId: "someone else" }, "test");
+  expect(new Set(calls).size).toBe(2);
 });
 
 test("snapshot writers distinguish an unavailable store from a successful empty result", async () => {
@@ -57,25 +59,26 @@ test("snapshot writers distinguish an unavailable store from a successful empty 
   expect(await empty.getSnapshot("user", "main", { throwOnError: true })).toBe("");
 });
 
-test("a plain store receives only assigned facts and provenance, not original conversations or model decisions", async () => {
+test("a plain store receives only extracted facts and provenance, not original conversations or model decisions", async () => {
   const prefix = crypto.randomUUID();
-  const writes: TopicWrite[][] = [];
+  const writes: FactWrite[][] = [];
   const partitions: string[] = [];
   const memory = service(prefix, key => store({
-    async save(groups) { partitions.push(key); writes.push(groups); },
+    async catalog() { throw new Error("No page index"); },
+    async save() { throw new Error("Unexpected grouped write"); },
+    async saveFacts(facts) { partitions.push(key); writes.push(facts); },
   }));
   memory.ingestTurnAsync(side, "one", "unaccepted proposal", { messageId: "m1", explicit: false });
   memory.ingestTurnAsync(side, "two", "second response", { messageId: "m2", explicit: false });
   await memory.flush(side);
   await memory.drain();
   expect(partitions).toEqual([memoryKey(prefix, side)]);
-  expect(writes[0]).toHaveLength(1);
-  const group = writes[0][0];
-  expect(group.id).toBeTruthy();
-  expect(Object.keys(group).sort()).toEqual(["facts", "id", "scope", "title"]);
-  expect(group.facts.map(f => f.text)).toEqual(["one", "two"]);
-  expect(group.facts.map(f => f.source.id)).toEqual(["m1", "m2"]);
-  for (const { source } of group.facts) {
+  const facts = writes[0];
+  expect(facts).toHaveLength(2);
+  expect(facts.map(f => f.text)).toEqual(["one", "two"]);
+  expect(facts.map(f => f.source.id)).toEqual(["m1", "m2"]);
+  for (const { source, ...fields } of facts) {
+    expect(Object.keys(fields).sort()).toEqual(["entities", "text"]);
     expect(Object.keys(source).sort()).toEqual(["id", "sessionId", "timestamp"]);
     expect(source.sessionId).toBe(side.id);
   }
@@ -83,8 +86,8 @@ test("a plain store receives only assigned facts and provenance, not original co
 
 test("a pending old-format write resumes with the original identity and does not invoke topic planning", async () => {
   const prefix = crypto.randomUUID();
-  const key = prefix + ":topics:" + memoryKey(prefix, side);
-  const source = { id: "old", sessionId: side.id, user: "before", assistant: "reply",
+  const key = prefix + ":topics:" + memoryKey(prefix, main);
+  const source = { id: "old", sessionId: main.id, user: "before", assistant: "reply",
     timestamp: new Date().toISOString(), explicit: false };
   const topic = { tag: "topic:" + crypto.randomUUID(), title: "Existing", scope: "Existing matter" };
   const decision = { candidates: [{ ...topic, pageId: "old-page" }], groups: [
@@ -99,15 +102,15 @@ test("a pending old-format write resumes with the original identity and does not
     async catalog() { plans++; throw new Error("unexpected planning"); },
     async save(groups) { writes.push(groups); },
   }));
-  await memory.flush(side);
-  await memory.flush(side);
+  await memory.flush(main);
+  await memory.flush(main);
   expect(plans).toBe(0);
   expect(writes).toHaveLength(1);
   expect(writes[0][0].id).toBe(topic.tag);
   expect(writes[0][0].facts[0].source.id).toBe(source.id);
 });
 
-test("one topic call per batch projects only Main communication changes, in order, without reading legacy state", async () => {
+test("one extraction per batch projects only Main communication changes, in order, without reading legacy state", async () => {
   const prefix = crypto.randomUUID();
   const hash = new Bun.CryptoHasher("sha256").update(JSON.stringify([main.userId])).digest("hex");
   await redis.set(prefix + ":hindsight:profile:" + hash, profile);
@@ -127,7 +130,7 @@ test("one topic call per batch projects only Main communication changes, in orde
   memory.ingestTurnAsync(side, "side override", "reply");
   await memory.flush(side);
   expect(await read()).toBe(profile);
-  expect(await redis.get(prefix + ":topics:" + memoryKey(prefix, side) + ":reply-style")).toBeNull();
+  expect(await redis.get(prefix + ":topics:" + legacyMemoryKey(prefix, side) + ":reply-style")).toBeNull();
   memory.ingestTurnAsync(main, "ordinary", "reply");
   await memory.drain();
   expect(model.doGenerateCalls).toHaveLength(3);
@@ -140,7 +143,7 @@ test("losing the topic lease before commit never publishes a stale style", async
   const model = topicModel(() => JSON.parse(profile));
   const partition = memoryKey(prefix, main);
   const memory = createMemoryService({ prefix, redis, model, adapter: () => store({
-    async save() {
+    async saveFacts() {
       await redis.set(prefix + ":topics:" + partition + ":lock", "replacement", "EX", 30);
     },
   }) });

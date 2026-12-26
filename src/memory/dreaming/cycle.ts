@@ -4,7 +4,7 @@ import type { LanguageModel } from "ai";
 import type { Database } from "../../db";
 import { dreamRuns, dreamSources, sessions } from "../../db/schema";
 import { generationKeys } from "../../gateway/debouncer";
-import { memoryKey } from "../scope";
+import { legacyMemoryKey, memoryWriteLock } from "../scope";
 import type { MemoryAdapter } from "../store";
 import { relatedFacts } from "./relatedFacts";
 import { selectBatch } from "./batch";
@@ -31,13 +31,13 @@ async function withLease(o: DreamOptions, work: (args: {
   const [s] = await db.select().from(sessions).where(eq(sessions.id, sessionId));
   if (!s || !config.enabled || !policy.enabled || !config.scopes.includes(s.scopeType)) return "disabled";
   if ((o.now ?? new Date()).getTime() - s.updatedAt.getTime() < policy.idleMinutes * 60_000) return "active";
-  const partition = memoryKey(prefix, s);
+  const partition = legacyMemoryKey(prefix, s);
   const store = o.adapter(partition).maintenance;
   if (!store) throw new Error("Missing memory maintenance adapter");
   const root = prefix + ":topics:" + partition;
   const token = crypto.randomUUID();
-  const lock = root + ":lock";
-  const busy = [root, root + ":plan", prefix + ":dreaming:" + sessionId, ...Object.values(generationKeys(prefix, sessionId))];
+  const lock = memoryWriteLock(prefix, partition);
+  const busy = [root, root + ":plan", root + ":sessions", prefix + ":dreaming:" + sessionId, ...Object.values(generationKeys(prefix, sessionId))];
   const ttl = Math.max(180_000, config.settleMs + 60_000, config.timeoutMs + 60_000);
   if (!await redis.set(lock, token, "PX", ttl, "NX")) return "busy";
   try {

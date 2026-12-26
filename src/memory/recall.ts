@@ -72,10 +72,21 @@ export function renderEvidence(query: string, rows: Evidence[], order: "hybrid" 
   return pack(rankedLines(query, rows, order), 2000);
 }
 
+// Select by relevance first. Within that window, show dated source facts
+// newest first, preserving the positions of observations and undated rows.
+// A correction and its prior value can both be valid world records.
+function currentEvidence(query: string, rows: Evidence[]) {
+  const selected = renderEvidence(query, rows).split("\n");
+  const dates = new Map(rows.filter(r => Number.isFinite(r.mentionedAt)).map(r => [r.line, r.mentionedAt!]));
+  const timed = selected.filter(line => dates.has(line)).sort((a, b) => dates.get(b)! - dates.get(a)!);
+  let i = 0;
+  return selected.map(line => dates.has(line) ? timed[i++] : line).join("\n");
+}
+
 export async function snapshot(store: MemoryStore, query: string, timeout: number) {
   const signal = AbortSignal.timeout(timeout);
   const rows = await untilAborted(store.lookup(query, "snapshot", signal), signal);
-  return renderEvidence("", rows);
+  return currentEvidence("", rows);
 }
 
 // Mask covered spans before scoring additional topics. Overlapping character pairs
@@ -144,7 +155,16 @@ async function namedEvidence(index: TopicEvidence, query: string, ids: string[],
     m.id === f.topicIds[0] && searchable(f.text).includes(m.anchor)));
 }
 
-export async function recallContext(store: MemoryStore, query: string, history = false, expand = false) {
+// Normal recall consumes evidence only. Even a miss or a mix of old and
+// untagged rows must never authorize a legacy directory or root-page read.
+export async function recallContext(store: Pick<MemoryStore, "lookup">, query: string, history = false, expand = false) {
+  const signal = AbortSignal.timeout(3000);
+  const rows = await untilAborted(store.lookup(query, history ? "history" : "recall", signal, expand), signal);
+  return history ? renderEvidence(query, rows) : currentEvidence(query, rows);
+}
+
+// Explicit compatibility path for the old tagged-page reader. No online caller.
+export async function legacyTopicContext(store: MemoryStore, query: string, history = false, expand = false) {
   const signal = AbortSignal.timeout(3000);
   const rows = await untilAborted(store.lookup(query, history ? "history" : "recall", signal, expand), signal);
   const ids = [...new Set(rows.flatMap(row => row.topicIds))].slice(0, 12);
@@ -154,6 +174,13 @@ export async function recallContext(store: MemoryStore, query: string, history =
     store.evidence ? untilAborted(namedEvidence(store.evidence, query, ids, signal), signal).catch(() => []) : [],
   ]);
   if (!notes.length && !recent.length) return renderEvidence(query, rows);
+
+  // A tagged note cannot certify coverage of untagged claims. When both
+  // formats match, give the full base result first use of the budget.
+  if (rows.some(r => !r.topicIds.length)) {
+    return pack([...rankedLines(query, rows), ...recent.map(r => r.line),
+      ...notes.map(n => pack([n.title + "\n" + n.body], 420))], 2000);
+  }
 
   // Keep new matching facts even if their note is still being built.
   const selected = new Set([...notes.map(note => note.topicId), ...recent.flatMap(r => r.topicIds)]);

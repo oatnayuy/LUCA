@@ -20,7 +20,7 @@ test("the offline demo runs with an empty environment and prints a reproducible 
   expect(text).toBe(lines.join("\n") + "\n");
   expect(text).not.toContain("\x1b");
   expect(text).toContain("Scripted model and client");
-  expect(text).toMatch(/Main +Mina Chen\.\nSide +I couldn't verify/);
+  expect(text).toMatch(/Main +Mina Chen\.\nSide +Mina Chen\.\nOther +I couldn't verify/);
   expect(text).toMatch(/pending.*Disconnected.*count_text verified.*Reconnect/s);
   expect(lines.filter(line => line.startsWith("Inbox"))).toEqual([
     "Inbox    #1  Publication precedes approval by one hour. (2 lines)",

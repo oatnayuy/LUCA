@@ -3,11 +3,11 @@ import { maintenance } from "./maintenance";
 import type { Topic } from "../topics";
 import { z } from "zod";
 import { originalUserText, untrusted } from "../../context/untrusted";
-import type { MemoryStore, TopicEvidence, TopicWrite } from "../store";
+import type { FactWrite, MemoryStore, TopicEvidence, TopicWrite } from "../store";
 import { decodeEvidence, recallOptions, topicTag } from "./evidence";
 import { publicMemory } from "../evidence";
 
-type SourceRef = TopicWrite["facts"][number]["source"];
+type SourceRef = FactWrite["source"];
 export type PageOptions = {
   compactPageChars: number; pageTokens: number; pageMode?: "evidence" | "current";
   pageRefreshSeconds?: number;
@@ -129,9 +129,11 @@ export function topicBank(baseURL: string, apiKey: string | undefined, bank: str
     return hits.parse(data).results;
   }
 
+  // Keep LUCA's extracted claims intact. A retry can run in a fresh process.
+  const initialize = () => request("PUT", "", { retain_extraction_mode: "chunks" });
+
   async function catalog() {
-    // The service already extracted facts. Keep each fact intact on retain.
-    await request("PUT", "", { retain_extraction_mode: "chunks" });
+    await initialize();
     const pages = await directory();
     const ids = new Map(pages.map(p => [p.pageId, p.tag]));
     return {
@@ -142,20 +144,43 @@ export function topicBank(baseURL: string, apiKey: string | undefined, bank: str
     };
   }
 
+  async function retain(items: object[]) {
+    await initialize();
+    const result = await request("POST", "/memories", { async: false, items }, 90_000);
+    if (result.success !== true) throw new Error("Hindsight retain failed");
+  }
+
+  async function saveFacts(facts: FactWrite[]) {
+    if (!facts.length) return;
+    // Message IDs are server-issued primary keys. Number claims within each
+    // source so regrouping a batch cannot renumber another message's documents.
+    const ordinals = new Map<string, number>();
+    await retain(facts.map(({ text, source, entities }) => {
+      const index = ordinals.get(source.id) ?? 0;
+      ordinals.set(source.id, index + 1);
+      return {
+        document_id: `turn-${source.id}-fact-${index}`,
+        timestamp: source.timestamp, content: publicMemory(text),
+        entities: entities.map(text => ({ text })), resolve_entities: false,
+        metadata: { session_id: source.sessionId, message_id: source.id },
+      };
+    }));
+  }
+
+  // Replay tagged plans in place, preserving even the original group offsets.
   async function save(groups: TopicWrite[]) {
-    if (!groups.length) return;
+    if (!groups.some(g => g.facts.length)) return;
     const encode = await prepare(groups.flatMap(g => g.facts.map(f => f.source)));
     const items = groups.flatMap(({ id: tag, facts }, i) => facts.map(({ text, source, entities }, j) => ({
       ...encode(source, text), document_id: `turn-${source.id}-${i}-${j}`,
       tags: [tag], observation_scopes: "combined", entities: entities.map(text => ({ text })), resolve_entities: false,
       metadata: { session_id: source.sessionId, message_id: source.id },
     })));
-    const result = await request("POST", "/memories", { async: false, items }, 90_000);
-    if (result.success !== true) throw new Error("Hindsight retain failed");
+    await retain(items);
 
     const reserved = new Set<string>();
     const topics = await directory(reserved);
-    for (const group of groups) await savePage(group, topics, reserved);
+    for (const group of groups) if (group.facts.length) await savePage(group, topics, reserved);
   }
 
   async function savePage({ id: tag, title, scope }: Topic, known?: Awaited<ReturnType<typeof directory>>,
@@ -227,5 +252,5 @@ export function topicBank(baseURL: string, apiKey: string | undefined, bank: str
     },
     recent: (tags, signal) => recentEvidence(tags, path => request("GET", path, undefined, 500, signal)),
   };
-  return { catalog, save, reconcile, lookup, searchNotes, directory, evidence, maintenance: maintain };
+  return { catalog, save, saveFacts, reconcile, lookup, searchNotes, directory, evidence, maintenance: maintain };
 }

@@ -18,7 +18,7 @@ export async function gatewayFixture(model: ModelV4, memory: MemoryProvider = {
   ingestTurnAsync() {},
   async flush() {},
 }, filters: Guardrails = guardrails, debounceMs?: number,
-  config: Partial<Pick<Parameters<typeof createGateway>[0], "proactive" | "sideStyle" | "onTiming" | "threshold" | "keepRecentTokens" | "summarize" | "models">> & { idleTimeout?: number } = {}) {
+  config: Partial<Pick<Parameters<typeof createGateway>[0], "proactive" | "sideStyle" | "memoryPages" | "allowedSideRooms" | "onTiming" | "threshold" | "keepRecentTokens" | "summarize" | "models">> & { idleTimeout?: number } = {}) {
   const { idleTimeout, ...gatewayConfig } = config;
   const env = {
     REDIS_URL: process.env.TEST_REDIS_URL ?? "redis://127.0.0.1:16391",

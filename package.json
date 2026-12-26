@@ -39,13 +39,13 @@
     "db:migrate": "bun src/db/migrate.ts"
   },
   "dependencies": {
-    "@ai-sdk/anthropic": "^4.0.0",
-    "@ai-sdk/openai": "^4.0.0",
-    "@ai-sdk/openai-compatible": "^3.0.0",
-    "@langfuse/otel": "^6.1.1",
-    "@langfuse/tracing": "^6.1.1",
-    "@opentelemetry/sdk-trace-node": "^2.12.1",
-    "ai": "^7.0.185",
+    "@ai-sdk/anthropic": "^4.0.128",
+    "@ai-sdk/openai": "^4.0.144",
+    "@ai-sdk/openai-compatible": "^3.0.112",
+    "@langfuse/otel": "^6.2.0",
+    "@langfuse/tracing": "^6.2.0",
+    "@opentelemetry/sdk-trace-node": "^2.12.2",
+    "ai": "^7.1.19",
     "bullmq": "^5.0.0",
     "drizzle-orm": "^0.45.0",
     "hono": "^4.0.0",
@@ -54,7 +54,7 @@
     "zod": "^4.0.0"
   },
   "devDependencies": {
-    "@types/bun": "^1.4.0",
+    "@types/bun": "^1.5.0",
     "drizzle-kit": "^0.31.0",
     "typescript": "^5.9.0"
   }

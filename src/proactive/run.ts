@@ -7,6 +7,8 @@ import { generationKeys } from "../gateway/debouncer";
 import type { Guardrails } from "../gateway/guardrails";
 import { guardrails } from "../gateway/guardrails";
 import { estimateTokens } from "../llm/tokens";
+import { careState } from "./careDecision";
+import { isCare, retireCare } from "./care";
 import { decide, review } from "./decide";
 import type { Action, Inference } from "./decide";
 import { advance, enabled } from "./schedule";
@@ -79,11 +81,17 @@ export async function runFollowUp(options: Runtime, id: string, revision: number
     .innerJoin(sessions, eq(sessions.id, followUps.sessionId)).where(match);
   if (!row) return "stale";
   const { session, item } = row;
+  const care = isCare(item);
+  const closed = care ? retireCare : { state: "closed" as const };
   const rules = config[item.source];
   const lock = prefix + ":proactive:processing:" + session.userId;
   const owner = crypto.randomUUID();
   const busy = () => redis.exists(...Object.values(generationKeys(prefix, session.id)));
   const defer = async (store: Store, nextAt = new Date(now().getTime() + config.retrySeconds * 1000)) => {
+    if (care && item.matter?.care && +nextAt >= Date.parse(item.matter.care.expires)) {
+      await store.update(followUps).set({ ...advance(), ...closed }).where(match);
+      return "complete" as const;
+    }
     await store.update(followUps).set({ ...advance(), nextAt }).where(match);
     return "deferred" as const;
   };
@@ -93,13 +101,16 @@ export async function runFollowUp(options: Runtime, id: string, revision: number
     const [stillDue] = await db.select({ id: followUps.id }).from(followUps).where(match);
     if (!stillDue) return "stale";
     const disabled = async () => !enabled(config, session) ||
+      (item.source === "discovered" && (care !== (config.discovery?.mode === "care") ||
+        (care && session.scopeType !== "main"))) ||
       (item.source === "discovered" && (!config.discovery?.enabled || !config.discovery.scopes.includes(session.scopeType))) ||
       await options.isOptedOut?.(session, item.source);
-    if (await disabled()) {
-      await db.update(followUps).set({ ...advance(), state: "closed" }).where(match);
+    const state = care ? await careState(db, item, now()) : undefined;
+    if (await disabled() || state === "closed") {
+      await db.update(followUps).set({ ...advance(), ...closed }).where(match);
       return "disabled";
     }
-    if (await busy() || (options.canRun && !await options.canRun(session, item))) return defer(db);
+    if (state === "pending" || await busy() || (options.canRun && !await options.canRun(session, item))) return defer(db);
     if (rules.checkBeforeRun || item.taskId) {
       const until = await blockedUntil(db, options, session, item, now());
       if (until) return defer(db, until);
@@ -109,6 +120,7 @@ export async function runFollowUp(options: Runtime, id: string, revision: number
       .from(asyncTasks).where(and(eq(asyncTasks.id, item.taskId), eq(asyncTasks.followUpId, id),
         eq(asyncTasks.sourceSessionId, session.id), eq(asyncTasks.userId, session.userId))) : [];
     if (item.taskId && !task) throw new Error("Missing proactive task");
+    const memoryRevision = care ? await options.memory.getRevision?.(session) : undefined;
     const decisionAt = now();
     let action: Action = await decide(options, session, item, decisionAt, task);
     if (action.kind === "notify") {
@@ -124,8 +136,9 @@ export async function runFollowUp(options: Runtime, id: string, revision: number
       if (!current) return "stale";
       if (await redis.get(lock) !== owner) throw new Error("Proactive lease expired");
       if (await busy() || seq !== await latest(tx, session.id)) return defer(tx);
-      if (await disabled()) {
-        await tx.update(followUps).set({ ...advance(), state: "closed" }).where(match);
+      if (care && memoryRevision !== await options.memory.getRevision?.(session)) return defer(tx);
+      if (await disabled() || (care && await careState(tx, item, now()) !== "ready")) {
+        await tx.update(followUps).set({ ...advance(), ...closed }).where(match);
         return "disabled";
       }
       const at = now();
@@ -146,14 +159,14 @@ export async function runFollowUp(options: Runtime, id: string, revision: number
         await tx.update(sessions).set({ updatedAt: at,
           lastEstimatedTokens: sql`${sessions.lastEstimatedTokens} + ${estimateTokens(action.text)}` }).where(eq(sessions.id, session.id));
       }
-      await tx.update(followUps).set({ ...advance(), ...nextRun(item, at) }).where(match);
+      await tx.update(followUps).set({ ...advance(), ...(care ? closed : nextRun(item, at)) }).where(match);
       return action.kind;
     });
     if (typeof result === "object") {
       await dispatch.enqueue(result.taskId).catch(() => console.warn("proactive_enqueue_deferred", { id }));
       return "dispatch";
     }
-    if (result === "notify") await dispatch.notify(session.userId).catch(() => console.warn("proactive_signal_deferred", { id }));
+    if (result === "notify" && !care) await dispatch.notify(session.userId).catch(() => console.warn("proactive_signal_deferred", { id }));
     return result;
   } finally {
     await redis.eval("if redis.call('GET',KEYS[1]) == ARGV[1] then return redis.call('DEL',KEYS[1]) end", 1, lock, owner);

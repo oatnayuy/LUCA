@@ -43,6 +43,13 @@
       "when": 1797312384199,
       "tag": "0005_discovery_turns",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1798276402257,
+      "tag": "0006_care",
+      "breakpoints": true
     }
   ]
 }

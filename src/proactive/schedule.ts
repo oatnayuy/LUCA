@@ -80,19 +80,21 @@ export function scheduleTools(db: Database, namespace: string, config: Proactive
       description: "List active scheduled and discovered follow-ups in this conversation for inspection or cancellation.",
       inputSchema: z.strictObject({}),
       async execute() {
-        const rows = await db.select({ id: followUps.id, objective: followUps.objective, dueAt: followUps.dueAt })
+        const rows = await db.select({ id: followUps.id, source: followUps.source, objective: followUps.objective, dueAt: followUps.dueAt })
           .from(followUps).where(available).orderBy(asc(followUps.nextAt)).limit(20);
         return untrusted(JSON.stringify(rows));
       },
     }),
     cancel_follow_up: tool({
-      description: "Cancel one uniquely identified follow-up when the user explicitly asks. List first if needed.",
+      description: "Cancel one uniquely identified follow-up when the user explicitly asks. List first. A request to stop check-ins only concerns discovered items. Never cancel a user reminder unless explicitly revoked.",
       inputSchema: z.strictObject({ id: z.uuid(), requestQuote: z.string().trim().min(2).max(500) }),
       async execute({ id, requestQuote }, { abortSignal }) {
         if (!text.includes(requestQuote)) return { status: "clarify" };
         return write(async tx => {
           abortSignal?.throwIfAborted();
-          const [row] = await tx.update(followUps).set({ ...advance(), state: "closed" })
+          const [item] = await tx.select().from(followUps).where(and(available, eq(followUps.id, id)));
+          const [row] = await tx.update(followUps).set({ ...advance(), state: "closed",
+            ...(item?.key.startsWith("care:") && { objective: "", matter: null, evidence: null }) })
             .where(and(available, eq(followUps.id, id))).returning({ id: followUps.id });
           return { status: row ? "cancelled" : "not_found" };
         });

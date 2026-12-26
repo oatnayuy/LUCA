@@ -1,7 +1,8 @@
 import { Queue, Worker } from "bullmq";
-import { and, asc, eq, lte } from "drizzle-orm";
+import { and, asc, eq, lte, like } from "drizzle-orm";
 import { followUps } from "../db/schema";
 import { pendingDiscovery, runDiscovery, type DiscoveryReader } from "./discoveryWorker";
+import { retireCare } from "./care";
 import { runFollowUp } from "./run";
 import type { Runtime } from "./run";
 import { scheduleInspection } from "./schedule";
@@ -48,8 +49,11 @@ export function startProactive(options: Runtime & { discoveryModel?: Runtime["mo
       return await runFollowUp(options, id, revision);
     } catch (error) {
       if (job.attemptsMade + 1 >= (job.opts.attempts ?? 1)) {
-        await db.update(followUps).set({ state: "failed", updatedAt: new Date() }).where(and(
-          eq(followUps.id, id), eq(followUps.namespace, prefix), eq(followUps.revision, revision), eq(followUps.state, "ready")));
+        const target = and(eq(followUps.id, id), eq(followUps.namespace, prefix),
+          eq(followUps.revision, revision), eq(followUps.state, "ready"));
+        const retired = await db.update(followUps).set({ ...retireCare, state: "failed", updatedAt: new Date() })
+          .where(and(target, like(followUps.key, "care:%"))).returning({ id: followUps.id });
+        if (!retired.length) await db.update(followUps).set({ state: "failed", updatedAt: new Date() }).where(target);
       }
       throw error;
     }

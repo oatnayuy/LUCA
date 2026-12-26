@@ -72,7 +72,7 @@ function priorSource(p: z.infer<typeof strictRequest>, history: History[], turns
 export async function checkSources(db: Database | DbTransaction, namespace: string, sessionId: string,
   m: Matter & { priorId?: string; triggerId?: string }, evidence: string | null, wake = false) {
   if (!m.priorId || !m.triggerId || !m.aspect || !evidence) return;
-  const eligible = and(eq(discoveryTurns.namespace, namespace), eq(discoveryTurns.sessionId, sessionId),
+  const eligible = and(eq(discoveryTurns.care, false), eq(discoveryTurns.namespace, namespace), eq(discoveryTurns.sessionId, sessionId),
     eq(messages.sessionId, sessionId), eq(messages.role, "user"));
   const records = () => db.select({ id: messages.id, seq: messages.seq, content: messages.content,
     createdAt: messages.createdAt, role: messages.role })
@@ -102,7 +102,7 @@ export function discoverable(config: ProactiveConfig, session: Session) {
 
 export function discovery(db: Database, namespace: string, config: ProactiveConfig) {
   const settings = config.discovery;
-  if (!config.enabled || !settings?.enabled) return;
+  if (!config.enabled || !settings?.enabled || settings.mode === "care") return;
   const strict = settings.mode === "existing";
   const candidate: z.ZodType<Suggestion> = strict ? strictRequest : request;
   const suggestions = z.array(candidate.nullable().catch(null)).max(20);

@@ -19,6 +19,7 @@ import type { MemoryPages } from "../memory/pages";
 import { memoryPageTurn } from "../memory/pages/tools";
 import { mergeReplyStyle, readReplyStyle } from "../memory/replyStyle";
 import type { StyleChange } from "../memory/replyStyle";
+import { preference } from "../proactive/care";
 import { discoverable } from "../proactive/discovery";
 import { scheduleTools } from "../proactive/schedule";
 import type { ProactiveConfig } from "../proactive/config";
@@ -175,13 +176,16 @@ export function createGenerator(options: {
         }
         if (rows.length) {
           const insert = tx.insert(messages).values(rows);
+          const care = options.proactive?.discovery?.mode === "care";
           if (session && options.proactive && discoverable(options.proactive, session) && !job.recovering &&
+              (!care || (session.scopeType === "main" && user.seq >
+                ((await preference(tx, options.prefix, session.id))?.through ?? user.seq))) &&
               !outputBlocked && (typeof reply !== "string" || (job.signal.aborted && emitted.length > 0))) {
             const saved = await insert.returning({ id: messages.id, role: messages.role, calls: messages.toolCalls });
             // Discovery can process the user's message without joining a
             // reply. The Side lookup marker is only for chat history.
             const last = sideEvidence ? undefined : saved.findLast(r => r.role === "assistant" && !r.calls);
-            await tx.insert(discoveryTurns).values({ namespace: options.prefix, sessionId: session.id,
+            await tx.insert(discoveryTurns).values({ care, namespace: options.prefix, sessionId: session.id,
               messageId: job.id, replyId: last?.id }).onConflictDoNothing();
           } else await insert;
         }

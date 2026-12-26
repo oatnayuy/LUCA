@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNull } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, notLike } from "drizzle-orm";
 import type Redis from "ioredis";
 import { Hono } from "hono";
 import type { Context } from "hono";
@@ -7,7 +7,8 @@ import { verify } from "hono/jwt";
 import { streamSSE } from "hono/streaming";
 import type { SSEStreamingApi } from "hono/streaming";
 import { z } from "zod";
-import { asyncTasks, inboxEvents, messages, proactiveDeliveries, sessions } from "../db/schema";
+import { preference, setCare } from "../proactive/care";
+import { asyncTasks, followUps, inboxEvents, messages, proactiveDeliveries, sessions } from "../db/schema";
 import { eventChannel } from "../workers/queue";
 import { createDebouncer } from "./debouncer";
 import { createGenerator } from "./generate";
@@ -124,6 +125,29 @@ export function createGateway(options: Parameters<typeof createGenerator>[0] & {
   });
   const limitBody = bodyLimit({ maxSize: 16_384 });
 
+  app.get("/care", async c => {
+    const [main] = await db.select().from(sessions).where(and(eq(sessions.userId, c.get("userId")),
+      eq(sessions.scopeType, "main")));
+    const available = options.proactive?.enabled && options.proactive.discovery?.enabled &&
+      options.proactive.discovery.mode === "care";
+    return c.json({ available: !!available, enabled: !!(main && await preference(db, prefix, main.id)) });
+  });
+  app.post("/care", limitBody, async c => {
+    const input = z.strictObject({ enabled: z.boolean() }).safeParse(await c.req.json().catch(() => null));
+    if (!input.success) return c.json({ error: "invalid_preference" }, 400);
+    const { enabled } = input.data;
+    if (enabled && (!options.proactive?.enabled || !options.proactive.discovery?.enabled ||
+      options.proactive.discovery.mode !== "care")) return c.json({ error: "care_unavailable" }, 409);
+    const userId = c.get("userId");
+    await db.transaction(async tx => {
+      if (enabled) await tx.insert(sessions).values({ userId, scopeType: "main", scopeId: "default" }).onConflictDoNothing();
+      const [main] = await tx.select().from(sessions).where(and(eq(sessions.userId, userId),
+        eq(sessions.scopeType, "main"))).for("update");
+      if (main) await setCare(tx, prefix, main.id, enabled);
+    });
+    return c.json({ enabled });
+  });
+
   function inbox(userId: string, sessionId?: string) {
     return db.select(taskFields).from(inboxEvents).innerJoin(asyncTasks, eq(inboxEvents.taskId, asyncTasks.id))
       .where(and(eq(inboxEvents.userId, userId), isNull(asyncTasks.notifiedAt),
@@ -133,11 +157,12 @@ export function createGateway(options: Parameters<typeof createGenerator>[0] & {
 
   function deliveries(userId: string, sessionId?: string) {
     return db.select({ id: messages.id, sessionId: messages.sessionId, content: messages.content,
-      createdAt: messages.createdAt, followUpId: proactiveDeliveries.followUpId })
-      .from(proactiveDeliveries).innerJoin(messages, eq(messages.id, proactiveDeliveries.messageId))
+      source: followUps.source, createdAt: messages.createdAt, followUpId: proactiveDeliveries.followUpId })
+      .from(proactiveDeliveries).innerJoin(followUps, eq(proactiveDeliveries.followUpId, followUps.id))
+      .innerJoin(messages, eq(messages.id, proactiveDeliveries.messageId))
       .innerJoin(sessions, eq(messages.sessionId, sessions.id))
       .where(and(eq(sessions.userId, userId), isNull(proactiveDeliveries.acknowledgedAt),
-        sessionId ? eq(sessions.id, sessionId) : undefined)).orderBy(asc(messages.seq)).limit(100);
+        sessionId ? eq(sessions.id, sessionId) : notLike(followUps.key, "care:%"))).orderBy(asc(messages.seq)).limit(100);
   }
 
   function eventStream(c: Context<Auth>, generation?: { id: string; sessionId: string; cursor: string }) {
@@ -245,7 +270,7 @@ export function createGateway(options: Parameters<typeof createGenerator>[0] & {
   app.get("/events", (c) => eventStream(c));
   app.get("/inbox", async (c) => {
     const userId = c.get("userId");
-    return c.json({ events: await inbox(userId), messages: await deliveries(userId) });
+    return c.json({ events: await inbox(userId), messages: await deliveries(userId, z.uuid().safeParse(c.req.query("sessionId")).data) });
   });
   app.post("/inbox/ack", limitBody, async (c) => {
     const input = ackInput.safeParse(await c.req.json().catch(() => null));

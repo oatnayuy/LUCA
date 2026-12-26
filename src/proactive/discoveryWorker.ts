@@ -1,5 +1,5 @@
 import { generateText, Output, stepCountIs } from "ai";
-import { and, asc, desc, eq, inArray, isNull, lt, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { z } from "zod";
 import { originalUserText, untrusted } from "../context/untrusted";
@@ -10,6 +10,7 @@ import { measureGeneration, type ModelV4 } from "../llm/provider";
 import type { MemoryProvider, MemorySession } from "../memory/interface";
 import type { ProactiveConfig } from "./config";
 import { discoverable, discovery, type DiscoveryTurn, type History } from "./discovery";
+import { discoverCare } from "./careDiscovery";
 import { wallTime } from "./discoveryTime";
 
 export type DiscoveryReader = {
@@ -67,7 +68,7 @@ function readersFor(options: Options, before: bigint, cite: (row: {id:string; se
     search_history: {
       description: "Search older turns in this conversation, newest first. Use a short verbatim phrase or name.",
       async read(session, query, signal) {
-        const matches = await rows(db).where(and(eq(discoveryTurns.namespace, prefix),
+        const matches = await rows(db).where(and(eq(discoveryTurns.care, false), eq(discoveryTurns.namespace, prefix),
           eq(discoveryTurns.sessionId, session.id), lt(messages.seq, before),
           sql`position(lower(${query}) in lower(${messages.content})) > 0`))
           .orderBy(desc(messages.seq)).limit(5);
@@ -110,7 +111,9 @@ export async function pendingDiscovery(db: Database, prefix: string, config: Pro
   const cutoff = new Date(now.getTime() - settings.idleMs);
   return db.select({ sessionId: discoveryTurns.sessionId }).from(discoveryTurns)
     .innerJoin(sessions, eq(sessions.id, discoveryTurns.sessionId))
-    .where(and(eq(discoveryTurns.namespace, prefix), isNull(discoveryTurns.processedAt), inArray(sessions.scopeType, scopes)))
+    .where(and(eq(discoveryTurns.care, settings.mode === "care"),
+      settings.mode === "care" ? isNotNull(discoveryTurns.careAllowed) : undefined,
+      eq(discoveryTurns.namespace, prefix), isNull(discoveryTurns.processedAt), inArray(sessions.scopeType, scopes)))
     .groupBy(discoveryTurns.sessionId)
     .having(sql`count(*) >= ${settings.batchSize} or max(${discoveryTurns.queuedAt}) <= ${cutoff.toISOString()}::timestamptz`)
     .orderBy(sql`min(${discoveryTurns.queuedAt})`).limit(100);
@@ -121,14 +124,16 @@ export async function pendingDiscovery(db: Database, prefix: string, config: Pro
 export async function runDiscovery(options: Options, sessionId: string) {
   const { db, prefix, config, memory, model } = options;
   const settings = config.discovery;
-  const processor = discovery(db, prefix, config);
-  if (!processor || !settings) return;
+  if (!settings?.enabled || !config.enabled) return;
   const now = options.now?.() ?? new Date();
   const signal = AbortSignal.timeout(settings.timeoutMs);
-  const owned = and(eq(discoveryTurns.namespace, prefix), eq(discoveryTurns.sessionId, sessionId));
+  const owned = and(eq(discoveryTurns.care, false), eq(discoveryTurns.namespace, prefix), eq(discoveryTurns.sessionId, sessionId));
   const pending = and(owned, isNull(discoveryTurns.processedAt));
   const [session] = await db.select().from(sessions).where(eq(sessions.id, sessionId));
   if (!session || !discoverable(config, session)) return;
+  if (settings.mode === "care") return discoverCare(options, session, now, signal);
+  const processor = discovery(db, prefix, config);
+  if (!processor) return;
   const inputs = await rows(db).where(pending).orderBy(asc(messages.seq)).limit(settings.batchSize);
   if (!inputs.length) return;
   if (inputs.length < settings.batchSize) {

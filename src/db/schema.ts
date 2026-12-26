@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { bigserial, boolean, check, index, integer, jsonb, pgTable, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
+import { bigint, bigserial, boolean, check, index, integer, jsonb, pgTable, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
 
 export const scopeTypes = ["main", "side"] as const;
 export const taskStatuses = ["pending", "running", "completed", "failed", "cancelled"] as const;
@@ -97,9 +97,27 @@ export const dreamRuns = pgTable("dream_runs", {
   ...timestamps(),
 }, t => [index("dream_runs_idx").on(t.partition, t.createdAt)]);
 
+// Absence is opt-out. Only the Main session can own this preference.
+export const carePreferences = pgTable("care_preferences", {
+  sessionId: uuid("session_id").primaryKey().references(() => sessions.id, { onDelete: "cascade" }),
+  namespace: text().notNull(),
+  through: bigint({ mode: "bigint" }).notNull(),
+  muted: jsonb().$type<{ topic: string; until: string | null }[]>().notNull().default([]),
+});
+
+export type Care = {
+  kind: "event" | "emotion";
+  expires: string;
+  end: string | null;
+  moveId?: string;
+  moveQuote?: string;
+};
+
 // Only eligible chat turns enter discovery. The original text stays in messages.
 export const discoveryTurns = pgTable("discovery_turns", {
   messageId: uuid("message_id").primaryKey().references(() => messages.id, { onDelete: "cascade" }),
+  care: boolean().notNull().default(false),
+  careAllowed: boolean("care_allowed"),
   replyId: uuid("reply_id").references(() => messages.id, { onDelete: "set null" }),
   sessionId: uuid("session_id").notNull().references(() => sessions.id, { onDelete: "cascade" }),
   namespace: text().notNull(),
@@ -119,7 +137,7 @@ export const followUps = pgTable("follow_ups", {
   source: text({ enum: ["user", "app", "discovered"] }).notNull(),
   objective: text().notNull(),
   evidence: text(),
-  matter: jsonb().$type<{ subject: string; aspect: string | null; intentId?: string; priorId?: string; triggerId?: string }>(),
+  matter: jsonb().$type<{ subject: string; aspect: string | null; intentId?: string; priorId?: string; triggerId?: string; care?: Care }>(),
   skill: text(),
   direct: boolean().notNull().default(false),
   quietHours: jsonb("quiet_hours").$type<{ start: string; end: string; timeZone: string }>(),

@@ -25,6 +25,7 @@ type Processor = {
 };
 export type QueueOptions = {
   organizer?: Organizer;
+  onRetention?: (turns: Turn[], decision: Decision) => Promise<void>;
   record?: (partition: string, turns: Turn[], decision: Decision) => Promise<void>;
   onError?: (error: unknown) => void;
   batchSize?: number; delayMs?: number; onDecision?: (partition: string, decision: Decision) => void;
@@ -76,7 +77,7 @@ const finish = `
   return n`;
 
 export function topicQueue(redis: Pick<Redis, "eval">, prefix: string, processor: (partition: string) => Processor,
-  { batchSize = 5, delayMs = 45_000, organizer, record, onDecision, onError }: QueueOptions = {}) {
+  { batchSize = 5, delayMs = 45_000, organizer, record, onRetention, onDecision, onError }: QueueOptions = {}) {
   const root = prefix + ":topics:";
   // A pre-upgrade poller must never interpret a session queue as a bank ID.
   const legacyDue = root + "due";
@@ -159,6 +160,7 @@ export function topicQueue(redis: Pick<Redis, "eval">, prefix: string, processor
             redis.call('set', KEYS[2], ARGV[2]); return 1 end`, 2, keys[2], keys[4], owner, JSON.stringify(batch));
           if (!ok) throw new Error("Topic lease lost");
         }
+        await onRetention?.(incoming.slice(0, batch.count), batch.decision);
         await api.save(batch.decision);
         const eligible = incoming.slice(0, batch.count).filter(t => !batch.decision.restricted?.includes(t.id));
         if (eligible.length) await record?.(partition, eligible, batch.decision);

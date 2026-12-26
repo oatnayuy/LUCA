@@ -7,7 +7,7 @@ import type { ScopeType, Session } from "../db/schema";
 export type MemorySession = Pick<Session, "id" | "userId" | "scopeType">;
 
 export interface MemoryProvider {
-  recall(scope: MemorySession, query: string, history?: boolean, expand?: boolean): Promise<string>;
+  recall(scope: MemorySession, query: string, history?: boolean, expand?: boolean, throwOnError?: boolean): Promise<string>;
   // Optional for providers without shared, versioned writes.
   getRevision?(scope: MemorySession): Promise<string>;
   // Writers must distinguish a successful empty read from an unavailable store.

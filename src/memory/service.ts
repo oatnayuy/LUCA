@@ -49,10 +49,10 @@ export function createMemoryService({ adapter, prefix, redis, model, topics, org
     (...args) => memory.ingestTurnAsync(...args)) });
 
   const memory: MemoryProvider = {
-    async recall(scope, query, history, expand) {
+    async recall(scope, query, history, expand, throwOnError) {
       try {
         return publicMemory(await recallContext(store(scope), query, history, expand));
-      } catch { return ""; }
+      } catch (error) { if (throwOnError) throw error; return ""; }
     },
     async getRevision(scope) {
       return await redis.get(prefix + ":topics:" + memoryKey(prefix, scope) + ":revision") ?? "0";

@@ -20,7 +20,7 @@ const clock = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
 const discoveryOptions = z.strictObject({
   enabled: z.boolean().default(true),
   policy,
-  mode: z.enum(["existing", "current", "open"]).default("open"),
+  mode: z.enum(["existing", "current", "open", "care"]).default("open"),
   scopes: z.array(z.enum(["main", "side"])).default(["main"]),
   batchSize: z.int().min(1).max(20).default(5),
   idleMs: z.int().min(0).max(86400000).default(300000),
@@ -35,7 +35,8 @@ const discoveryOptions = z.strictObject({
   window: z.strictObject({
     start: clock.default("08:00"), end: clock.default("20:00"), preferred: clock.default("10:00"),
   }).prefault({}).refine(w => w.start <= w.preferred && w.preferred < w.end, "Invalid local review window"),
-}).refine(v => !v.requireRead || (v.tools.length > 0 && v.maxSteps > 1), "Required discovery reads need tools and a decision step");
+}).refine(v => v.mode !== "care" || (v.scopes.length === 1 && v.scopes[0] === "main" && !v.requireRead),
+  "Care is Main-only and never searches chat history").refine(v => !v.requireRead || (v.tools.length > 0 && v.maxSteps > 1), "Required discovery reads need tools and a decision step");
 
 const schema = z.strictObject({
   enabled: z.boolean().default(true),
@@ -54,5 +55,11 @@ const schema = z.strictObject({
 export type ProactiveConfig = z.infer<typeof schema>;
 export function parseProactiveConfig(raw?: string) {
   const input = raw ? JSON.parse(raw) : {};
-  return schema.parse(input);
+  const config = schema.parse(input);
+  if (config.discovery?.mode === "care") {
+    config.discovered.maxPerDay = 1;
+    config.discovered.cooldownSeconds = Math.max(86400, config.discovered.cooldownSeconds);
+    config.discovered.checkBeforeRun = true;
+  }
+  return config;
 }

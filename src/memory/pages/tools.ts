@@ -3,16 +3,38 @@ import { z } from "zod";
 import { untrusted } from "../../context/untrusted";
 import { publicMemory } from "../evidence";
 import { memoryGoal, type MemoryGoal } from "../interface";
+import { referencesSelection } from "./controls";
+import type { Command } from "./suggestions";
 import { folders, pageId } from "./catalog";
 import type { MemoryPages } from "./index";
 
 // Bound to one gateway turn. The model cannot supply a bank, user, query,
 // source material or replacement body when relaying a goal.
-export function memoryPageTurn(pages: ReturnType<MemoryPages>) {
+export function memoryPageTurn(pages: ReturnType<MemoryPages>, input?: { text: string; previous?: string; signal: AbortSignal }) {
+  const controls = input && pages.controls?.(input.signal);
+  let command: Command | undefined;
+  let displayed = false;
+  async function manage() {
+    if (!controls || !input || goal || displayed) return { status: "not_authorized" };
+    command = await controls.resolve(input.text, input.previous);
+    if (!command) return { status: "not_authorized", guidance: "Ask to list suggestions again or request an exact command." };
+    goal = "organize";
+    return { status: "pending_after_turn", guidance: "Pending. The result will appear separately. Do not claim success." };
+  }
   let goal: MemoryGoal | undefined;
   let reads = 0;
   const unavailable = { status: "unavailable", guidance: "Use recall_memory for missing facts. Do not claim success." };
   const tools = {
+    ...(controls && { page_suggestions: tool({
+      description: "Show proposed new notes on request (list), or relay an explicit selection, rejection, lock or unlock (manage). Never for quotes.",
+      inputSchema: z.strictObject({ action: z.enum(["list", "manage"]) }),
+      async execute({ action }) {
+        if (action === "manage") return manage();
+        if (goal || displayed) return { status: "not_authorized" };
+        displayed = true;
+        return controls.show();
+      },
+    }) }),
     list_memory_pages: tool({
       description: "List this account's shared thematic memory pages. Titles are navigation hints only.",
       inputSchema: z.strictObject({ offset: z.number().int().nonnegative().optional() }),
@@ -59,14 +81,16 @@ export function memoryPageTurn(pages: ReturnType<MemoryPages>) {
         "organize for a lasting thematic note, append for additions or corrections to an original note only. " +
         "Use organize for a standalone note or when creation is also authorized. Never for a temporary summary, question, quotation or ordinary statement.",
       inputSchema: z.strictObject({ goal: memoryGoal }),
-      execute(input, { abortSignal }) {
+      async execute(args, { abortSignal }) {
         abortSignal?.throwIfAborted();
         if (goal) return { status: "tool_budget_exceeded" };
-        goal = input.goal;
+        if (displayed) return { status: "not_authorized" };
+        if (controls && input && referencesSelection(input.text)) return manage();
+        goal = args.goal;
         return { status: "pending_after_turn", saved: false,
           guidance: "Staged only. Do not promise execution, acceptance or success. Results come separately in the inbox." };
       },
     }),
   };
-  return { tools, get goal() { return goal; } };
+  return { tools, get command() { return command; }, get displayed() { return displayed; }, shown: controls?.shown, get goal() { return goal; } };
 }

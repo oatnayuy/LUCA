@@ -1,3 +1,4 @@
+import { pageControls } from "./controls";
 import { blocked, hiddenPages, deniedDocuments } from "../barrier";
 import type { Database } from "../../db";
 import type Redis from "ioredis";
@@ -51,6 +52,7 @@ export function createMemoryPages({ db, prefix, baseURL, apiKey, redis }: Option
     }
 
     return {
+      controls: db ? (signal: AbortSignal) => pageControls(db, redis, prefix, bank, session.id, connect(signal)) : undefined,
       async initialize(signal?: AbortSignal) {
         await change(async request => initialize(request, await directory(request)), signal);
       },

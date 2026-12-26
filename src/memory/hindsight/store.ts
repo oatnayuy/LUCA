@@ -162,7 +162,9 @@ export function topicBank(baseURL: string, apiKey: string | undefined, bank: str
         document_id: `turn-${source.id}-fact-${index}`,
         timestamp: source.timestamp, content: publicMemory(text),
         entities: entities.map(text => ({ text })), resolve_entities: false,
-        metadata: { session_id: source.sessionId, message_id: source.id },
+        // HS renders mentioned_at to minutes in reflect. Keep the original instant
+        // in metadata as well, without rewriting the source text or event date.
+        metadata: { session_id: source.sessionId, message_id: source.id, source_timestamp: source.timestamp },
       };
     }));
   }

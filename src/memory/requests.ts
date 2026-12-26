@@ -1,3 +1,4 @@
+import type { Command } from "./pages/suggestions";
 import { memoryVisible } from "../db/schema";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { originalUserText } from "../context/untrusted";
@@ -11,10 +12,10 @@ import type { Work } from "./pages/organizer";
 // The task id is the gateway's user-message PK. Never derive authority from
 // a model receipt or a recovered assistant reply. No duplicate transcript.
 export async function registerMemory(tx: DbTransaction, prefix: string, session: MemorySession,
-  id: string, goal: MemoryGoal, priorReply?: string) {
+  id: string, goal: MemoryGoal, priorReply?: string, command?: Command) {
   await tx.insert(asyncTasks).values({ id, userId: session.userId, sourceSessionId: session.id,
     title: goal === "remember" ? "记忆请求" : "整理长期笔记", taskType: memoryTask,
-    status: "running", payload: { prefix, goal, priorReply }, resultSummary: "已受理，等待处理。" });
+    status: "running", payload: { prefix, goal, priorReply, command }, resultSummary: "已受理，等待处理。" });
 }
 
 function pending(prefix: string) {
@@ -41,7 +42,7 @@ export async function recoverRequests(db: Database, prefix: string, ingest: Memo
     const goal = memoryGoal.parse(payload.goal);
     await db.update(asyncTasks).set({ updatedAt: new Date() }).where(and(pending(prefix), eq(asyncTasks.id, id)));
     ingest({ userId, id: sourceSessionId, scopeType }, originalUserText(content ?? ""), "", {
-      messageId: id, explicit: true, goal, timestamp: createdAt.toISOString(),
+      messageId: id, explicit: true, goal, control: !!payload.command, timestamp: createdAt.toISOString(),
       ...(typeof payload.priorReply === "string" && { priorReply: payload.priorReply }),
     });
   }
@@ -56,6 +57,8 @@ export async function receipt(db: Database, prefix: string, bank: string, job: W
       memoryKey(prefix, { id: job.sessionId, userId: task.userId, scopeType }) !== bank) {
     throw new Error("Memory authorization mismatch");
   }
+  if (!!task.payload.command !== !!job.control) throw new Error("Page control mismatch");
+  if (job.control) job.command = task.payload.command as Command;
   return async (summary: string, terminal: boolean) => {
     const resultSummary = summary.slice(0, 500);
     await db.transaction(async tx => {

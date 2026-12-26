@@ -26,7 +26,7 @@ export function inferenceServices(env: WorkerEnv, redis: Redis, db?: Database) {
     settleMs: dreamConfig.settleMs, pages: dreamConfig.enabled
       ? { ...dreamConfig, order: db && dreamConfig.pageMode === "current" ? sourceOrder(db) : undefined } : undefined });
   const memory = createMemoryService({
-    organizer: db && { db, baseURL: env.HINDSIGHT_BASE_URL, apiKey: env.HINDSIGHT_API_KEY },
+    organizer: db && { db, suggestions: true, baseURL: env.HINDSIGHT_BASE_URL, apiKey: env.HINDSIGHT_API_KEY },
     adapter, topics: db ? {
       record: dreamConfig.enabled ? recordSources(db, dreamConfig.scopes) : undefined,
       recover: proactive.enabled && proactive.discovery?.enabled && proactive.discovery.mode === "care"

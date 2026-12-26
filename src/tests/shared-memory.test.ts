@@ -116,7 +116,7 @@ test("one account retains chunks without tags, corrects across rooms and never s
   const model = plan({ facts: [claim(1, first), claim(1, time)] }, {
     facts: [claim(1, update, ["东馆"])], communication: [{ ...claim(1, "这里只要简短回答。"), style }],
   }, { facts: [claim(1, "我的猫叫芋圆。")] }, { ignore: [1] });
-  type Item = { content: string; document_id: string; timestamp: string; metadata: { session_id: string; message_id: string } };
+  type Item = { content: string; document_id: string; timestamp: string; metadata: { session_id: string; message_id: string; source_timestamp: string } };
   const banks = new Map<string, Item[]>();
   const writes: unknown[] = [];
   const server = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch(request) {
@@ -152,9 +152,10 @@ test("one account retains chunks without tags, corrects across rooms and never s
     const rows = banks.get(bank)!;
     expect(rows.map(r => r.content)).toEqual([first, time, update]);
     expect(rows.map(r => r.document_id)).toEqual(["turn-m1-fact-0", "turn-m1-fact-1", "turn-m2-fact-0"]);
-    expect(rows[2].metadata).toEqual({ session_id: a.id, message_id: "m2" });
+    expect(rows[2].metadata).toEqual({ session_id: a.id, message_id: "m2", source_timestamp: rows[2].timestamp });
     for (const row of rows) {
       expect("tags" in row).toBe(false);
+      expect(row.metadata.source_timestamp).toBe(row.timestamp);
       expect(Number.isFinite(Date.parse(row.timestamp))).toBe(true);
     }
     for (const room of [main, b]) {

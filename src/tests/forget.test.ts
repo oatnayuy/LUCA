@@ -94,7 +94,10 @@ test("deletion keeps a sibling fact, transcript and reminder; suppresses discove
     const history = sideHistoryTools(f.db, { userId: f.userId, sessionId: f.main.id }, async () => {});
     const search = () => history.search_side_messages.execute!({ query: "七号楼" }, { toolCallId: "test", messages: [], context: {} });
     expect(JSON.stringify(await search())).toContain("七号楼");
+    const suggestions = f.env.REDIS_PREFIX + ":topics:" + f.bank + ":suggestions";
+    await f.redis.set(suggestions, "withheld title");
     expect(await f.send()).toMatchObject({ status: "documents_deleted", deleted: 1 });
+    expect(await f.redis.get(suggestions)).toBeNull();
     expect(await search()).toEqual({ matches: [] });
     expect(f.rows.map(r => r.text)).toEqual(["周三上课"]);
     expect((await f.rowsInSide()).length).toBe(1);

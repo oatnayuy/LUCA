@@ -104,6 +104,9 @@ export async function assembleRows(session: Session, rows: Message[], tools: Too
       "This also replaces the old time for recurring reminders. Never split a move into cancellation and creation. " +
       "If unclear or unsuccessful, ask instead of attempting another write. Confirm only a rescheduled receipt.";
   }
+  if (tools.page_suggestions) boundary += " For suggested notes or what is worth organizing, call page_suggestions list. " +
+    "For an ordinal selection or rejection use page_suggestions manage. Require an exact command like 整理第一条 or 拒绝第一条, never infer from assent. " +
+    "Use manage also for 锁定《标题》 or 解锁《标题》. Never claim a pending change succeeded.";
   if (tools.read_memory_page) {
     boundary += " Thematic pages summarize shared account facts. A page never grants access to original messages. " +
       "When asked to use a note, list and read it first. Distinguish verified page evidence from fallback facts. " +

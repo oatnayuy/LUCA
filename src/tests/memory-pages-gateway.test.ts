@@ -3,6 +3,8 @@ import { eq } from "drizzle-orm";
 import { asyncTasks } from "../db/schema";
 import { finishTask } from "../db/tasks";
 import { createMemoryService } from "../memory/service";
+import { rememberGeneration } from "../memory/pages/ownership";
+import { connection, directory } from "../memory/pages/catalog";
 import { memoryOrganizer } from "../memory/pages/organizer";
 import { memoryKey } from "../memory/scope";
 import { gatewayFixture, main, sse } from "./gatewayFixture";
@@ -150,6 +152,11 @@ for (const outcome of ["failed", "verified", "unknown", "omission"] as const) {
     try {
       const { pages, bank } = t;
       const { page } = await (await pages.pages(t.scope, pages.model, t.f.env.REDIS_PREFIX).prepare("园艺课"))!();
+      // This test exercises a LUCA-created, previously verified generation.
+      // prepare() bypasses the worker, so seed its ownership receipt too.
+      const req = connection(pages.options.baseURL, undefined, bank, AbortSignal.timeout(3000));
+      await rememberGeneration(t.f.redis, t.f.env.REDIS_PREFIX + ":topics:" + bank, req,
+        (await directory(req)).pages[0], pages.state.body);
       const worker = t.agent({ ...select(page.pageId), required: [2], unaffected: [], excluded: [] });
       await worker.step(bank);
       expect(pages.calls.some(c => c.path.endsWith("/refresh"))).toBe(false);
@@ -207,3 +214,73 @@ test("an explicit fact request completes once without granting page creation", a
     expect(t.writes()).toBe(1);
   } finally { await t.close(); }
 });
+
+for (const scenario of ["recover", "citation omitted", "wrong history", "wrong operation", "external edit", "locked", "rejected twice"]) {
+  test("rejected refresh needs a proven, unchanged generation and new evidence: " + scenario, async () => {
+    const t = await setup("append", true);
+    try {
+      const { pages, bank, f } = t;
+      const { state } = pages;
+      await (await pages.pages(t.scope, pages.model, f.env.REDIS_PREFIX).prepare("园艺课"))!();
+      const req = connection(pages.options.baseURL, undefined, bank, AbortSignal.timeout(5000));
+      const page = (await directory(req)).pages[0];
+      const root = f.env.REDIS_PREFIX + ":topics:" + bank;
+      const managed = root + ":managed:" + page.pageId;
+      await rememberGeneration(f.redis, root, req, page, state.body);
+      const plan = (n: number) => ({ ...select(page.pageId), action: "refresh", required: [n], unaffected: [], excluded: [] });
+      function record(id: string, text: string, n: number) {
+        const row = { ...fact(text, n), metadata: { message_id: id, session_id: t.scope.id }, document_id: "turn-" + id + "-fact-0",
+          mentioned_at: "2026-01-01T00:00:0" + n + ".000Z" };
+        state.hits.push(row);
+        state.rows.push(row);
+        if (n === 2) state.cited.push(row);
+        return row;
+      }
+      function write(body: string, second: number) {
+        state.refreshed = "2026-01-01T00:00:0" + second + ".500Z";
+        state.history = [{ previous_content: state.body, changed_at: state.refreshed }];
+        state.body = body;
+        state.write = { operation_type: "refresh_mental_model", mental_model_id: page.modelId,
+          started_at: "2026-01-01T00:00:0" + second + ".000Z", completed_at: state.refreshed,
+          result_metadata: { name: page.title, outcome: "content_written", content_len: body.length,
+            mental_model_id: scenario === "wrong operation" ? "other" : page.modelId } };
+      }
+      record(t.generationId, claim, 2);
+      await t.agent(plan(2)).step(bank);
+      write("- 仍然在北门集合。", 2);
+      if (scenario === "citation omitted") state.cited.pop();
+      if (scenario === "wrong history") state.history![0].previous_content = "手改过";
+      await t.agent({ accurate: false, complete: false }).step(bank);
+      expect((await t.task()).payload.outcome).toBe("unknown");
+      const pending = !scenario.startsWith("wrong");
+      expect((await f.redis.get(managed))?.startsWith("pending:")).toBe(pending);
+      const { createMemoryPages } = await import("../memory/pages");
+      const reader = createMemoryPages({ ...pages.options, redis: f.redis, prefix: f.env.REDIS_PREFIX })(t.scope);
+      expect((await reader.read(page.pageId)).status).toBe("facts");
+      if (scenario === "external edit") state.body = "我自己写的内容";
+      if (scenario === "locked") {
+        const { setLocked } = await import("../memory/pages/ownership");
+        expect(await setLocked(f.redis, root, req, page, true)).toBe(true);
+      }
+      const id = crypto.randomUUID();
+      const next = record(id, "园艺课最后定在四楼。", 3);
+      const task = JSON.stringify({ id, sessionId: t.scope.id, user: next.text, documents: [next.document_id], attempts: 0, deferred: false });
+      await f.redis.rpush(root + ":pages", task, task);
+      await t.agent(plan(3)).step(bank);
+      const success = scenario === "recover" || scenario === "citation omitted";
+      const shouldWrite = success || scenario === "rejected twice";
+      if (shouldWrite) {
+        state.cited = [...state.rows];
+        write(success ? next.text : "还是北门。", 3);
+        await t.agent({ accurate: success, complete: true }).step(bank);
+      }
+      await t.agent(plan(3)).step(bank);
+      expect(await f.redis.llen(root + ":pages")).toBe(0);
+      expect(pages.calls.filter(c => c.path.endsWith("/refresh")).map(c => c.data))
+        .toEqual(shouldWrite ? [{ mode: "full" }, { mode: "full" }] : [{ mode: "full" }]);
+      expect(pages.calls.filter(c => c.path === "/pages")).toHaveLength(1);
+      expect((await reader.read(page.pageId)).status).toBe(success ? "page" : "facts");
+      if (scenario === "rejected twice") expect((await f.redis.get(managed))?.startsWith("pending:")).toBe(true);
+    } finally { await t.close(); }
+  });
+}

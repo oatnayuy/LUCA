@@ -81,6 +81,17 @@ export function createMemoryService({ adapter, prefix, redis, model, topics, org
     },
     ingestTurnAsync(scope, userText, assistantText, source) {
       const key = memoryKey(prefix, scope);
+      if (source?.control && source.goal === "organize" && source.messageId && !source.noPage && organizer) {
+        const root = prefix + ":topics:";
+        const job = { control: true, id: source.messageId, sessionId: scope.id, goal: source.goal,
+          user: userText, documents: [], attempts: 0, deferred: false };
+        void redis.eval(`
+          if redis.call('set',KEYS[1],1,'NX','EX',604800) then
+            redis.call('rpush',KEYS[2],ARGV[1]); redis.call('zadd',KEYS[3],0,ARGV[2])
+          end`, 3, root + key + ":control:" + job.id, root + key + ":pages", root + "pages:due",
+          JSON.stringify(job), key).catch(() => console.warn("page_control_enqueue_failed"));
+        return;
+      }
       queue.enqueue(key, {
         id: source?.messageId ?? crypto.randomUUID(), sessionId: scope.id, scopeType: scope.scopeType,
         timestamp: source?.timestamp ?? new Date().toISOString(), ...(source?.priorReply !== undefined && { priorReply: source.priorReply }),

@@ -53,6 +53,16 @@ The existing memory consumer recovers missed enqueues from PostgreSQL. A success
 
 The consumer checkpoints the target and required sources before submission. It releases the bank lease between checks. After a lost response it checks the tree and evidence without blindly resubmitting. A page result requires a current native body and matching citations, plus a gate-model review of coverage and corrections. This review is fallible. The account's `/tasks` endpoint shows pending work and its source session. Read `resultSummary` in `/inbox` for the separate fact and page outcomes. A completed request can return a clarification or an unconfirmed result. Acknowledge its ID through `/inbox/ack`.
 
+### Online page suggestions
+
+In the standard gateway, successful eligible fact batches can also propose notes. The proposal step sees at most 16 recent verified fact references (seven days), the directory and no transcript. It can emit zero to three suggestions with at least two distinct supporting facts. This window is shared by Main and Side. It is independent of the legacy Dreaming worker. A later bank revision invalidates outstanding proposals until reconsidered. A skipped or failed review can miss a useful subject. It does not roll back the retained facts.
+
+Ask what is worth organizing in the current chat. The foreground `page_suggestions` tool lists suggestions on demand. Use `整理第一条` or `拒绝第一条` on the next turn (also 二/三 or 1/2/3). The display expires after ten minutes and cannot be confirmed in another session. A selection is single-use, even if the organizer cannot finish. Rejection removes those references from the window and suppresses the normalized title for 30 days. A new explicit request can still organize the subject. Suggestions are never temporary HS pages. Visible replies and tool results remain in that chat. Selected pages and their titles are shared across the account.
+
+Use `锁定《标题》` and `解锁《标题》` for a uniquely named managed page. Check the inbox for the actual result. A lock prevents LUCA from refreshing the page. Changed, ambiguous and unrecognized pages are protected, including during erasure. Affected pages can remain hidden pending manual review. Unlocking cannot claim a manually created or edited page. Only a verified LUCA generation with matching identity and body can be managed. External concurrent edits are not transactional with HS. Use serialized writers.
+
+This version adds Redis ownership receipts and short-lived references. No SQL migration is needed. Drain all pending memory work before switching versions, including control tasks. Never mix old and new consumers. Existing pages without receipts remain readable but protected. Loss of Redis receipts also protects pages, and discards active suggestions. Back up Redis with the other stores.
+
 ## Switching versions
 
 1. Stop accepting new work, drain old writers and take consistent PostgreSQL, Redis and Hindsight backups. Keep the deployment prefix stable. Avoid mixed writers. Old Main facts become searchable from Side. The former private Side banks remain separate, with no automatic migration or fallback. Old in-flight tagged plans replay in their original banks.

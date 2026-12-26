@@ -191,6 +191,10 @@ export function topicQueue(redis: Pick<Redis, "eval">, prefix: string, processor
         const changed = style !== undefined || !!batch.decision.facts?.length || batch.decision.groups.some(g => g.facts.length);
         const jobs = organizer && queue !== partition
           ? pageJobs(incoming.slice(0, batch.count), batch.decision) : [];
+        if (jobs.length && changed && organizer?.suggestions) {
+          const revision = String(Number(await redis.eval("return redis.call('get',KEYS[1])", 1, bank + ":revision") ?? "0") + 1);
+          for (const job of jobs) if (!job.goal && !job.deferred) job.discoverAt = revision;
+        }
         const left = await redis.eval(finish, keys.length + 5, ...keys, checks, bank + ":dirty", bank + ":revision",
           bank + ":pages", root + "pages:due",
           owner, queue, batch.count, JSON.stringify(batch.next), Date.now(), style ?? "", partition, changed ? 1 : 0,

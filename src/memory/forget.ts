@@ -9,6 +9,7 @@ import { digest, excision, intact, inventory, remove, replaceFact, targetFor } f
 import type { MemorySession } from "./interface";
 import { memoryKey, memoryWriteLock, styleKeyForPartition } from "./scope";
 import { blocked, deniedDocuments, hiddenPages, pageWritesHeld, quarantine } from "./barrier";
+import { editable, rememberGeneration } from "./pages/ownership";
 import { locked } from "./pages";
 import { connection, directory, reuse, type Request } from "./pages/catalog";
 import { citations, coverage, cursor, fingerprint, frontier, identities, reviewKey } from "./pages/evidence";
@@ -92,14 +93,15 @@ export function eraser(config: OrganizerConfig, prefix: string, redis: Pick<Redi
     const { bank, targets } = job;
     const root = prefix + ":topics:" + bank;
     const fields = targets[0]?.style ?? [];
-    await redis.eval(`redis.call('incr',KEYS[1])
+    await redis.eval(`redis.call('del',KEYS[3])
+      redis.call('incr',KEYS[1])
       local raw = redis.call('get',KEYS[2])
       if raw and #ARGV > 0 then
         local style = cjson.decode(raw)
         for i = 1,#ARGV do style[ARGV[i]] = 'unspecified' end
         redis.call('set',KEYS[2],cjson.encode(style))
       end
-      return 1`, 2, root + ":revision", styleKeyForPartition(prefix, bank), ...fields);
+      return 1`, 3, root + ":revision", styleKeyForPartition(prefix, bank), root + ":suggestions", ...fields);
     for (const id of job.pages) {
       const key = reviewKey(prefix, bank, id);
       await redis.eval("return redis.call('del',KEYS[1],KEYS[2],KEYS[3])", 3, key, key + ":checked", key + ":excluded");
@@ -137,6 +139,12 @@ export function eraser(config: OrganizerConfig, prefix: string, redis: Pick<Redi
         pages.push(id);
         continue;
       }
+      const root = prefix + ":topics:" + bank;
+      const page = (await directory(request)).pages.find(p => p.pageId === id);
+      if (!page || (!ticket && !await editable(redis, root, request, page).catch(() => false))) {
+        pages.push(id);
+        continue;
+      }
       const ok = await refreshPage(request, bank, id, model, signal, publish, {
         ticket,
         async submitted(newTicket) {
@@ -149,6 +157,12 @@ export function eraser(config: OrganizerConfig, prefix: string, redis: Pick<Redi
         },
       }).catch(() => false);
       if (!ok) pages.push(id);
+      else {
+        const current = (await directory(request)).pages.find(p => p.pageId === id && p.modelId === page.modelId);
+        const note = current && await citations(request, bank, current);
+        if (!current || !note) pages.push(id);
+        else await rememberGeneration(redis, root, request, current, note.text);
+      }
     }
     await db.update(erasures).set({ pages, targets, state: pages.length ? "partial" : "verified", updatedAt: new Date() })
       .where(eq(erasures.id, job.id));

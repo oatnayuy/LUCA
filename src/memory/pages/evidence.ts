@@ -47,7 +47,7 @@ export function fingerprint(bank: string, page: Page, note: NonNullable<Awaited<
   return hash([bank, ref(page), page.modelId, note.seen, note.refreshed, note.text, note.facts]);
 }
 
-async function validate(request: Request, hits: Awaited<ReturnType<typeof lookup>>, ids: string[]) {
+export async function validate(request: Request, hits: Awaited<ReturnType<typeof lookup>>, ids: string[]) {
   const { items, missing } = z.object({ items: z.record(z.string(), z.unknown()), missing: z.array(z.string()) })
     .parse(await request("POST", "/memories/get", { ids }));
   const verified = new Map<string, z.infer<typeof source>>();

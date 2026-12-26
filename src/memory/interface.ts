@@ -14,6 +14,6 @@ export interface MemoryProvider {
   // Writers must distinguish a successful empty read from an unavailable store.
   getSnapshot(userId: string, scopeType: ScopeType, options?: { throwOnError: boolean }): Promise<string>;
   ingestTurnAsync(session: MemorySession, userText: string, assistantText: string,
-    source?: { messageId: string; explicit: boolean; timestamp?: string; priorReply?: string; goal?: MemoryGoal; noPage?: boolean }): void;
+    source?: { messageId: string; explicit: boolean; timestamp?: string; priorReply?: string; goal?: MemoryGoal; control?: boolean; noPage?: boolean }): void;
   flush(session: MemorySession): Promise<void>;
 }

@@ -200,7 +200,7 @@ export function createGenerator(options: {
         if (!forgetting && pageTurn?.goal && rows.some(r => r.role === "assistant" && !r.toolCalls && r.status === "done") &&
             !sideEvidence && !job.recovering && !outputBlocked && typeof reply !== "string") {
           if (originalUserText(user.content ?? "") !== job.text) throw new Error("Memory source mismatch");
-          await registerMemory(tx, options.prefix, current, job.id, pageTurn.goal, priorReply);
+          await registerMemory(tx, options.prefix, current, job.id, pageTurn.goal, priorReply, pageTurn.command);
           registered = true;
           await job.assertOwner();
           job.signal.throwIfAborted();
@@ -269,7 +269,13 @@ export function createGenerator(options: {
         job.signal.throwIfAborted();
         return run(tx);
       });
-      if (options.memoryPages) pageTurn = memoryPageTurn(options.memoryPages(session));
+      if (options.memoryPages) {
+        const pages = options.memoryPages(session);
+        const [prior] = pages.controls ? await db.select({ id: messages.id }).from(messages)
+          .where(and(eq(messages.sessionId, session.id), eq(messages.role, "user")))
+          .orderBy(desc(messages.seq)).limit(1).offset(1) : [];
+        pageTurn = memoryPageTurn(pages, { text: job.text, previous: prior?.id, signal: job.signal });
+      }
       const owner = session;
       const [preview] = memory.forget ? await db.select({ count: sql<number>`jsonb_array_length(${erasures.targets})` })
         .from(erasures).where(and(eq(erasures.session, owner.id), eq(erasures.state, "preview"),
@@ -386,6 +392,8 @@ export function createGenerator(options: {
       if (!reply.length) throw new Error("Model returned an empty reply");
       job.signal.throwIfAborted();
       await storeReply(reply, estimatedTokens);
+      if (pageTurn?.displayed && !sideEvidence && !forgetting && !outputBlocked)
+        await pageTurn.shown?.(job.id, emitted).catch(() => undefined);
       if (registered) job.memoryRequest?.();
       status = "done";
       return status;
@@ -404,7 +412,7 @@ export function createGenerator(options: {
       status = job.signal.aborted || outputBlocked ? "interrupted" : "failed";
       return status;
     } finally {
-      if (!forgetting && storedInput && session && !job.recovering && !outputBlocked &&
+      if (!forgetting && !pageTurn?.displayed && storedInput && session && !job.recovering && !outputBlocked &&
           (status === "done" || (status === "interrupted" && emitted.length > 0))) {
         const { id, userId, scopeType } = session;
         const scope = { id, userId, scopeType };
@@ -413,7 +421,7 @@ export function createGenerator(options: {
         const noPage = sideEvidence || status !== "done";
         const goal = registered && !noPage ? pageTurn?.goal : undefined;
         memory.ingestTurnAsync(scope, job.text, sideEvidence ? "" : emitted, {
-          messageId: job.id, explicit: !!goal || (!noPage && explicit), ...(goal && { goal }),
+          messageId: job.id, explicit: !!goal || (!noPage && explicit), ...(goal && { goal, control: !!pageTurn?.command }),
           ...(noPage && { noPage: true }), timestamp: inputTimestamp, ...(priorReply !== undefined && { priorReply }),
         });
       }

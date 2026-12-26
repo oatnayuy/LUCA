@@ -41,6 +41,8 @@ function fixture(redis: ReturnType<typeof testTopicStore>, ...plans: object[]) {
   const state = {
     delta: [] as { id: string; updated_at: string }[], incomplete: false,
     seen: "2026-01-01T00:00:00Z", refreshed: "2026-01-02T00:00:00Z", operation: "completed", fail: "", failFolder: "", afterInsert: 201, body: "- " + initial.text,
+    history: undefined as { previous_content: string; changed_at: string }[] | undefined,
+    write: undefined as object | undefined,
     wrongId: false, wrongBank: false, hits: [initial], cited: [initial], rows: [initial],
   };
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
@@ -75,12 +77,13 @@ function fixture(redis: ReturnType<typeof testTopicStore>, ...plans: object[]) {
     }
     const page = pages.find(p => path === "/pages/" + p.id);
     if (page) return reply({ ...page, id: state.wrongId ? id("kp-") : page.id, body: state.body });
+    if (state.history && pages.some(p => path === "/mental-models/" + p.mental_model_id + "/history")) return reply(state.history);
     const model = pages.find(p => path === "/mental-models/" + p.mental_model_id);
     if (model) return reply({ ...model, id: state.wrongId ? id("mm-") : model.mental_model_id, bank_id: state.wrongBank ? "foreign" : bank,
-      last_memory_seen_at: state.seen, last_refreshed_at: state.refreshed, content: state.body, is_page: true, reflect_response: { based_on: { world: state.cited } } });
+      last_memory_seen_at: state.seen, last_refreshed_at: state.refreshed, content: state.body, is_page: true, reflect_response: { based_on: { world: state.cited }, ...(state.write && { text: state.body, outcome: "content_written" }) } });
     if (pages.some(p => path === "/mental-models/" + p.mental_model_id + "/refresh"))
       return reply({ operation_id: "explicit" });
-    if (path.startsWith("/operations/")) return reply({ operation_id: path.split("/").at(-1), status: state.operation });
+    if (path.startsWith("/operations/")) return reply({ operation_id: path.split("/").at(-1), status: state.operation, ...state.write });
     if (path === "/memories/list") {
       const items = state.rows.map(r => ({ ...r, fact_type: r.type,
         updated_at: state.delta.find(d => d.id === r.id)?.updated_at ?? r.mentioned_at }));

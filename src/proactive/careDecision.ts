@@ -1,3 +1,4 @@
+import { memoryVisible } from "../db/schema";
 import { generateText, Output } from "ai";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -34,7 +35,7 @@ export async function decideCare(options: Inference, session: Session, item: Fol
   if (!care || !matter?.intentId || !item.evidence || session.scopeType !== "main" ||
       config.discovery?.mode !== "care" || await careState(db, item, now) !== "ready") return silent;
   const ids = [matter.intentId, ...(care.moveId ? [care.moveId] : [])];
-  const sources = await db.select().from(messages).where(and(eq(messages.sessionId, session.id),
+  const sources = await db.select().from(messages).where(and(memoryVisible, eq(messages.sessionId, session.id),
     eq(messages.role, "user"), inArray(messages.id, ids)));
   const timeline = [];
   for (const id of ids) {

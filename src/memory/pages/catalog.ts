@@ -17,6 +17,8 @@ export function connection(baseURL: string, apiKey: string | undefined, bank: st
     });
     if (path.split("?")[0] === "/pages/tree" && response.status === 404 &&
         (await response.json()).detail === "Bank '" + bank + "' not found") return null;
+    if (method === "GET" && path.startsWith("/documents/") && response.status === 404 &&
+        (await response.json()).detail === "Document not found") return null;
     if (!response.ok) throw new Error("Hindsight pages HTTP " + response.status);
     const result = await response.json();
     if (method === "PUT" && result.bank_id !== bank) throw new Error("Bank mismatch");

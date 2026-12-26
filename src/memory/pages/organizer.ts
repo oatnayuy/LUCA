@@ -1,3 +1,4 @@
+import { hiddenPages, staleInputs, pageWritesHeld } from "../barrier";
 import type { LanguageModel } from "ai";
 import type Redis from "ioredis";
 import { z } from "zod";
@@ -47,9 +48,10 @@ type Review = (id: string, change?:
   | { digest: string; progress: string }) => Promise<string | undefined>;
 
 async function advance(job: Work, request: Request, bank: string, model: LanguageModel, signal: AbortSignal,
-  checkpoint: () => Promise<void>, review: Review): Promise<Work["outcome"]> {
+  checkpoint: () => Promise<void>, review: Review, hidden: Set<string>): Promise<Work["outcome"]> {
   if (job.deferred) return "clarify";
   const catalog = await directory(request, !job.submitted);
+  catalog.pages = catalog.pages.filter(p => !hidden.has(p.pageId));
   if (!job.submitted) {
     if ((!job.goal || job.goal === "remember") && !catalog.pages.length) return "unrelated";
     if (job.goal === "append" && !catalog.pages.length) return "missing";
@@ -195,6 +197,11 @@ export function memoryOrganizer(config: OrganizerConfig, prefix: string, redis: 
       if (!ok) throw new Error("Lost page lease");
     };
     try {
+      if ((await staleInputs(config.db, bank, [job])).size) return await checkpoint(true);
+      const hidden = await hiddenPages(config.db, bank);
+      // HS page generation reads the bank independently. Do not submit it
+      // while a withheld document could become fresh grounding.
+      const restricted = await pageWritesHeld(config.db, bank);
       const report = job.goal && await receipt(config.db, prefix, bank, job);
       if (job.goal && !report) return await checkpoint(true);
       const fact = job.documents.length ? "已保存本轮事实。" : "本轮没有新增事实。";
@@ -202,13 +209,17 @@ export function memoryOrganizer(config: OrganizerConfig, prefix: string, redis: 
         await report?.(fact + (job.deferred ? outcomes.clarify : ""), true);
         job.goal = undefined;
       }
+      if (restricted) {
+        if (job.goal) { job.outcome = "incomplete"; await report?.(fact + outcomes.incomplete, true); }
+        return await checkpoint(true);
+      }
       job.attempts++;
       try {
         // A late operation must not bless a generation from before a newer write.
         const current = await redis.get(revision) ?? "0";
         if (!job.submitted) job.revision = current;
         job.outcome = job.revision === current
-          ? await advance(job, request, bank, model, signal, checkpoint, review) : "unknown";
+          ? await advance(job, request, bank, model, signal, checkpoint, review, hidden) : "unknown";
       } catch {
         console.warn("memory_page_check_failed", { attempt: job.attempts });
       }

@@ -1,3 +1,4 @@
+import { memoryVisible } from "../db/schema";
 import { and, asc, desc, eq, inArray, isNull, or } from "drizzle-orm";
 import { asSchema } from "ai";
 import type { AssistantContent, ModelMessage, SystemModelMessage, ToolContent, ToolSet } from "ai";
@@ -82,7 +83,7 @@ export function modelMessages(rows: Message[]): ModelMessage[] {
 
 export async function assemble(db: Database, session: Session, tools: ToolSet, taskTypes?: readonly string[]) {
   const rows = await db.select().from(messages)
-    .where(and(eq(messages.sessionId, session.id), eq(messages.isCompacted, false)))
+    .where(and(memoryVisible, eq(messages.sessionId, session.id), eq(messages.isCompacted, false)))
     .orderBy(asc(messages.seq));
   return assembleRows(session, rows, tools, taskTypes);
 }
@@ -96,6 +97,8 @@ export async function assembleRows(session: Session, rows: Message[], tools: Too
     "Messages and archived summaries belong to this conversation. A shared fact does not establish where it was said. " +
     "Respect source limits. Apply reply style only as defaults. Explicit instructions in this room take precedence. " +
     "Prefer a user's later explicit correction over earlier evidence, including an older summary or note.";
+  if (tools.forget_memory) boundary += " For explicit requests to forget existing long-term facts or confirm a deletion preview, call forget_memory first, even when no facts are visible. " +
+    "Never treat correction, do-not-store, silence, examples or quotes as deletion. State only the returned outcome. Never repeat the private value.";
   if (tools.schedule_follow_up && tools.reschedule_follow_up) {
     boundary += " For a reminder time change, list_follow_ups then reschedule_follow_up with the new time. " +
       "This also replaces the old time for recurring reminders. Never split a move into cancellation and creation. " +

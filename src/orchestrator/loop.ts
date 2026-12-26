@@ -140,6 +140,7 @@ export async function orchestrate(
         delegated && "A worker accepted the delegated work. Acknowledge it briefly. Do not perform the assigned checks again or claim that unassigned checks were delegated.",
       ].filter(Boolean).join("\n");
       const instructions = body ? [...context.instructions, { role: "system" as const, content: body }] : context.instructions;
+      if (results.some(r => r.toolName === "forget_memory")) return { instructions, activeTools: [], toolChoice: "none" };
       if (budget.finish(stepNumber)) return { instructions, activeTools: [], toolChoice: "none" };
       // A denied replacement still needs the registered handler to return its typed rejection on a retry.
       const activeTools = Object.keys({ ...context.tools, ...skills?.activeTools() })

@@ -22,7 +22,7 @@ export function inferenceServices(env: WorkerEnv, redis: Redis, db?: Database) {
     appId: env.WECHAT_APP_ID, appSecret: env.WECHAT_APP_SECRET, redis, fallback: guardrails,
   }) : guardrails;
   const dreamConfig = parseDreamConfig(env.DREAMING_CONFIG);
-  const adapter = createHindsightAdapter({ baseURL: env.HINDSIGHT_BASE_URL, apiKey: env.HINDSIGHT_API_KEY,
+  const adapter = createHindsightAdapter({ db, baseURL: env.HINDSIGHT_BASE_URL, apiKey: env.HINDSIGHT_API_KEY,
     settleMs: dreamConfig.settleMs, pages: dreamConfig.enabled
       ? { ...dreamConfig, order: db && dreamConfig.pageMode === "current" ? sourceOrder(db) : undefined } : undefined });
   const memory = createMemoryService({
@@ -44,7 +44,7 @@ export function inferenceServices(env: WorkerEnv, redis: Redis, db?: Database) {
 export function runtimeGateway(env: GatewayEnv, db: Database, redis: Redis, dispatch: TaskDispatch) {
   const services = inferenceServices(env, redis, db);
   const gateway = createGateway({
-    memoryPages: createMemoryPages({ baseURL: env.HINDSIGHT_BASE_URL, apiKey: env.HINDSIGHT_API_KEY,
+    memoryPages: createMemoryPages({ db, baseURL: env.HINDSIGHT_BASE_URL, apiKey: env.HINDSIGHT_API_KEY,
       prefix: env.REDIS_PREFIX, redis }),
     ...services, db, redis, prefix: env.REDIS_PREFIX, dispatch, authSecret: env.AUTH_SECRET,
     sideStyle: env.SIDE_STYLE_REFRESH === "turn" ? { mode: "turn" } : undefined,

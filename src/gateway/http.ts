@@ -1,3 +1,4 @@
+import { memoryVisible } from "../db/schema";
 import { and, asc, desc, eq, inArray, isNull, notLike } from "drizzle-orm";
 import type Redis from "ioredis";
 import { Hono } from "hono";
@@ -161,7 +162,7 @@ export function createGateway(options: Parameters<typeof createGenerator>[0] & {
       .from(proactiveDeliveries).innerJoin(followUps, eq(proactiveDeliveries.followUpId, followUps.id))
       .innerJoin(messages, eq(messages.id, proactiveDeliveries.messageId))
       .innerJoin(sessions, eq(messages.sessionId, sessions.id))
-      .where(and(eq(sessions.userId, userId), isNull(proactiveDeliveries.acknowledgedAt),
+      .where(and(memoryVisible, eq(sessions.userId, userId), isNull(proactiveDeliveries.acknowledgedAt),
         sessionId ? eq(sessions.id, sessionId) : notLike(followUps.key, "care:%"))).orderBy(asc(messages.seq)).limit(100);
   }
 

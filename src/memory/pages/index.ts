@@ -1,3 +1,5 @@
+import { blocked, hiddenPages, deniedDocuments } from "../barrier";
+import type { Database } from "../../db";
 import type Redis from "ioredis";
 import { untilAborted } from "../../llm/abort";
 import type { MemorySession } from "../interface";
@@ -10,7 +12,7 @@ export { folders } from "./catalog";
 export type { Folder, PageRef } from "./catalog";
 
 type Options = {
-  prefix: string; baseURL: string; apiKey?: string; redis: Pick<Redis, "eval" | "get">;
+  db?: Database; prefix: string; baseURL: string; apiKey?: string; redis: Pick<Redis, "eval" | "get">;
 };
 function deadline(ms: number, signal?: AbortSignal) {
   const timer = AbortSignal.timeout(ms);
@@ -39,7 +41,7 @@ export async function locked<T>(redis: Options["redis"], key: string, request: R
   }
 }
 
-export function createMemoryPages({ prefix, baseURL, apiKey, redis }: Options) {
+export function createMemoryPages({ db, prefix, baseURL, apiKey, redis }: Options) {
   return (session: MemorySession) => {
     const bank = memoryKey(prefix, session);
     const connect = (signal: AbortSignal) => connection(baseURL, apiKey, bank, signal);
@@ -54,7 +56,8 @@ export function createMemoryPages({ prefix, baseURL, apiKey, redis }: Options) {
       },
       async list(signal?: AbortSignal) {
         const { pages } = await directory(connect(deadline(2500, signal)), true);
-        return pages.map(ref);
+        const hidden = db && await hiddenPages(db, bank);
+        return pages.filter(p => !hidden?.has(p.pageId)).map(ref);
       },
       async read(pageId: string, signal?: AbortSignal) {
         const timeout = deadline(4500, signal);
@@ -62,8 +65,8 @@ export function createMemoryPages({ prefix, baseURL, apiKey, redis }: Options) {
         const root = prefix + ":topics:" + bank;
         const revision = await untilAborted(redis.get(root + ":revision"), timeout).catch(() => undefined);
         const page = (await directory(request)).pages.find(p => p.pageId === pageId);
-        if (!page) return { status: "not_found" } as const;
-        return evidence(request, bank, page, async (digest, progress) => {
+        if (!page || (db && (await hiddenPages(db, bank)).has(pageId))) return { status: "not_found" } as const;
+        const result = await evidence(request, bank, page, async (digest, progress) => {
           if (revision === undefined) return false;
           const key = reviewKey(prefix, bank, pageId);
           const ok = await untilAborted(redis.eval(`
@@ -78,6 +81,11 @@ export function createMemoryPages({ prefix, baseURL, apiKey, redis }: Options) {
           timeout.throwIfAborted();
           return ok === 1;
         });
+        if (db && "facts" in result && result.facts) {
+          const denied = await deniedDocuments(db, bank);
+          if (result.facts.some(f => blocked(denied, f.documentId, f.factId, f.text))) return { status: "no_evidence" } as const;
+        }
+        return result;
       },
     };
   };

@@ -1,3 +1,4 @@
+import { memoryVisible } from "../db/schema";
 import { generateText, Output, tool } from "ai";
 import type { ToolSet } from "ai";
 import { z } from "zod";
@@ -64,7 +65,7 @@ export async function decide(options: Inference, session: Session, item: FollowU
   const [recent, snapshot] = await Promise.all([
     db.select({ id: messages.id, seq: messages.seq, createdAt: messages.createdAt,
       role: messages.role, content: messages.content }).from(messages).where(and(
-      eq(messages.sessionId, session.id), isNull(messages.toolCalls), ne(messages.role, "tool"),
+      memoryVisible, eq(messages.sessionId, session.id), isNull(messages.toolCalls), ne(messages.role, "tool"),
     )).orderBy(desc(messages.seq)).limit(8),
     session.scopeType === "main"
       ? untilAborted(memory.getSnapshot(session.userId, "main"), AbortSignal.timeout(1600)).catch(() => "")

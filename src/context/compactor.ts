@@ -1,3 +1,4 @@
+import { memoryVisible } from "../db/schema";
 import { generateText, Output } from "ai";
 import type { LanguageModel } from "ai";
 import { and, eq, inArray } from "drizzle-orm";
@@ -143,7 +144,7 @@ export async function compact(
     const archivedRows = await tx.update(messages).set({ isCompacted: true }).where(and(
       eq(messages.sessionId, session.id),
       eq(messages.isCompacted, false),
-      inArray(messages.id, archived.map(({ id }) => id)),
+      memoryVisible, inArray(messages.id, archived.map(({ id }) => id)),
     )).returning({ id: messages.id });
     if (archivedRows.length !== archived.length) throw new Error("Compaction history changed");
     const [updated] = await tx.update(sessions).set({

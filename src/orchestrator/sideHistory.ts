@@ -1,3 +1,4 @@
+import { memoryVisible } from "../db/schema";
 import { tool } from "ai";
 import { and, asc, desc, eq, gt, inArray, isNull, lt, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
@@ -42,7 +43,7 @@ export function sideHistoryTools(db: Database, viewer: Viewer, onEvidence: () =>
   // Both search and dereference (including neighbors) must satisfy the same
   // live owner/scope check. Archived messages remain in this table.
   function visible() {
-    return and(eq(current.id, viewer.sessionId), eq(current.userId, viewer.userId),
+    return and(memoryVisible, eq(current.id, viewer.sessionId), eq(current.userId, viewer.userId),
       eq(current.scopeType, "main"), eq(sessions.scopeType, "side"),
       allowedRooms && inArray(sessions.scopeId, allowedRooms(viewer)),
       inArray(messages.role, ["user", "assistant"]), isNull(messages.toolCalls),

@@ -1,3 +1,4 @@
+import { memoryVisible } from "../db/schema";
 import { generateText, Output, stepCountIs } from "ai";
 import { and, asc, desc, eq, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
@@ -30,10 +31,11 @@ const reply = alias(messages, "discovery_reply");
 const fields = { id: messages.id, user: messages.content, assistant: reply.content,
   timestamp: messages.createdAt, seq: messages.seq };
 const rows = (db: Database) => db.select(fields).from(discoveryTurns)
-  .innerJoin(messages, and(eq(messages.id, discoveryTurns.messageId), eq(messages.role, "user"),
+  .innerJoin(messages, and(memoryVisible, eq(messages.id, discoveryTurns.messageId), eq(messages.role, "user"),
     eq(messages.sessionId, discoveryTurns.sessionId)))
   .leftJoin(reply, and(eq(reply.id, discoveryTurns.replyId), eq(reply.role, "assistant"),
-    eq(reply.sessionId, discoveryTurns.sessionId), isNull(reply.toolCalls)));
+    eq(reply.sessionId, discoveryTurns.sessionId), isNull(reply.toolCalls),
+    sql`not exists (select 1 from memory_masks where message_id = ${reply.id})`));
 
 // A bounded, local history hint for policies that depend on prior user statements.
 // Shared phrases only select evidence. They cannot authorize a follow-up.
@@ -165,7 +167,7 @@ export async function runDiscovery(options: Options, sessionId: string) {
     db.select({ objective: followUps.objective, source: followUps.source, state: followUps.state,
       sent: proactiveDeliveries.deliveredAt, content: messages.content }).from(followUps)
       .leftJoin(proactiveDeliveries, eq(followUps.id, proactiveDeliveries.followUpId))
-      .leftJoin(messages, and(eq(messages.id, proactiveDeliveries.messageId), eq(messages.sessionId, sessionId)))
+      .leftJoin(messages, and(memoryVisible, eq(messages.id, proactiveDeliveries.messageId), eq(messages.sessionId, sessionId)))
       .where(and(eq(followUps.namespace, prefix), eq(followUps.sessionId, sessionId)))
       .orderBy(desc(followUps.updatedAt)).limit(5),
     settings.preload && session.scopeType === "main"

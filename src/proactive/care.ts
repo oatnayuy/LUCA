@@ -1,3 +1,4 @@
+import { memoryVisible } from "../db/schema";
 import { generateText, Output } from "ai";
 import { z } from "zod";
 import { originalUserText, untrusted } from "../context/untrusted";
@@ -64,7 +65,7 @@ export function careRecovery(db: Database, namespace: string, now = () => new Da
       .leftJoin(asyncTasks, eq(asyncTasks.id, messages.id))
       .where(and(eq(discoveryTurns.namespace, namespace), eq(discoveryTurns.care, true),
         isNull(discoveryTurns.careAllowed), isNull(discoveryTurns.processedAt), isNull(asyncTasks.id),
-        eq(sessions.scopeType, "main"), eq(messages.role, "user"), eq(messages.status, "done"),
+        memoryVisible, eq(sessions.scopeType, "main"), eq(messages.role, "user"), eq(messages.status, "done"),
         gt(messages.seq, carePreferences.through), gt(messages.seq, after),
         gt(discoveryTurns.queuedAt, new Date(at - screenTimeoutMs)),
         lt(discoveryTurns.queuedAt, new Date(at - 5000))))

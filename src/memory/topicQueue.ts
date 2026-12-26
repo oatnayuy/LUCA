@@ -25,6 +25,7 @@ type Processor = {
 };
 export type QueueOptions = {
   organizer?: Organizer;
+  stale?: (bank: string, turns: Turn[]) => Promise<Set<string>>;
   onRetention?: (turns: Turn[], decision: Decision) => Promise<void>;
   record?: (partition: string, turns: Turn[], decision: Decision) => Promise<void>;
   onError?: (error: unknown) => void;
@@ -77,7 +78,7 @@ const finish = `
   return n`;
 
 export function topicQueue(redis: Pick<Redis, "eval">, prefix: string, processor: (partition: string) => Processor,
-  { batchSize = 5, delayMs = 45_000, organizer, record, onRetention, onDecision, onError }: QueueOptions = {}) {
+  { batchSize = 5, delayMs = 45_000, stale, organizer, record, onRetention, onDecision, onError }: QueueOptions = {}) {
   const root = prefix + ":topics:";
   // A pre-upgrade poller must never interpret a session queue as a bank ID.
   const legacyDue = root + "due";
@@ -118,6 +119,24 @@ export function topicQueue(redis: Pick<Redis, "eval">, prefix: string, processor
         const session = incoming[0].sessionId;
         if (queue !== partition && incoming.some(t => sessionQueueKey(partition, t.sessionId) !== queue)) {
           throw new Error("Mismatched session queue");
+        }
+        if (stale) {
+          const old = await stale(partition, [...incoming, ...history.previous, ...history.deferred]);
+          history.previous = history.previous.filter(t => !old.has(t.id));
+          history.deferred = history.deferred.filter(t => !old.has(t.id));
+          if (old.size) history.suppressReply = true;
+          // Old plans were drained before the fence. Discard only stale queue
+          // heads; don't renumber any already committed document.
+          if (old.has(incoming[0].id)) {
+            const count = data[1] ? readBatch(data[1]).count : 1;
+            if (!incoming.slice(0, count).every(t => old.has(t.id))) throw new Error("Mixed stale plan");
+            await redis.eval(`if redis.call('get', KEYS[1]) == ARGV[1] then
+              redis.call('ltrim', KEYS[2], ARGV[2], -1); redis.call('del',KEYS[3],KEYS[1])
+              redis.call('zadd', KEYS[4], 0, ARGV[3]) end`, 4, keys[2], key, keys[4], index, owner, count, queue);
+            continue;
+          }
+          const boundary = incoming.findIndex(t => old.has(t.id));
+          if (boundary > 0) incoming.length = boundary;
         }
         let batch: Batch;
         if (data[1]) {
@@ -160,6 +179,7 @@ export function topicQueue(redis: Pick<Redis, "eval">, prefix: string, processor
             redis.call('set', KEYS[2], ARGV[2]); return 1 end`, 2, keys[2], keys[4], owner, JSON.stringify(batch));
           if (!ok) throw new Error("Topic lease lost");
         }
+        if (stale && (await stale(partition, incoming.slice(0, batch.count))).size) throw new Error("Expired memory plan");
         await onRetention?.(incoming.slice(0, batch.count), batch.decision);
         await api.save(batch.decision);
         const eligible = incoming.slice(0, batch.count).filter(t => !batch.decision.restricted?.includes(t.id));

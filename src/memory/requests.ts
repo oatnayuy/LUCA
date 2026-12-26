@@ -1,3 +1,4 @@
+import { memoryVisible } from "../db/schema";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { originalUserText } from "../context/untrusted";
 import type { Database, DbTransaction } from "../db";
@@ -25,7 +26,7 @@ function sources(db: Database) {
   return db.select({ task: asyncTasks, scopeType: sessions.scopeType,
     content: messages.content, createdAt: messages.createdAt }).from(asyncTasks)
     .innerJoin(sessions, and(eq(asyncTasks.sourceSessionId, sessions.id), eq(asyncTasks.userId, sessions.userId)))
-    .innerJoin(messages, and(eq(messages.id, asyncTasks.id), eq(messages.sessionId, sessions.id),
+    .innerJoin(messages, and(memoryVisible, eq(messages.id, asyncTasks.id), eq(messages.sessionId, sessions.id),
       eq(messages.role, "user"), eq(messages.status, "done")));
 }
 

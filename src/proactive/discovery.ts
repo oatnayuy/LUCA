@@ -1,3 +1,4 @@
+import { memoryVisible } from "../db/schema";
 import { createHash } from "node:crypto";
 import { and, asc, desc, eq, gt, gte, inArray, lt, or, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -72,7 +73,7 @@ function priorSource(p: z.infer<typeof strictRequest>, history: History[], turns
 export async function checkSources(db: Database | DbTransaction, namespace: string, sessionId: string,
   m: Matter & { priorId?: string; triggerId?: string }, evidence: string | null, wake = false) {
   if (!m.priorId || !m.triggerId || !m.aspect || !evidence) return;
-  const eligible = and(eq(discoveryTurns.care, false), eq(discoveryTurns.namespace, namespace), eq(discoveryTurns.sessionId, sessionId),
+  const eligible = and(memoryVisible, eq(discoveryTurns.care, false), eq(discoveryTurns.namespace, namespace), eq(discoveryTurns.sessionId, sessionId),
     eq(messages.sessionId, sessionId), eq(messages.role, "user"));
   const records = () => db.select({ id: messages.id, seq: messages.seq, content: messages.content,
     createdAt: messages.createdAt, role: messages.role })

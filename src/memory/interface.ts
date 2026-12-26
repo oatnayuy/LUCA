@@ -7,6 +7,7 @@ import type { ScopeType, Session } from "../db/schema";
 export type MemorySession = Pick<Session, "id" | "userId" | "scopeType">;
 
 export interface MemoryProvider {
+  forget?(owner: MemorySession, id: string, text: string, signal: AbortSignal, check: () => Promise<void>): Promise<unknown>;
   recall(scope: MemorySession, query: string, history?: boolean, expand?: boolean, throwOnError?: boolean): Promise<string>;
   // Optional for providers without shared, versioned writes.
   getRevision?(scope: MemorySession): Promise<string>;

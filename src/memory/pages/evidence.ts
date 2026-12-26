@@ -17,7 +17,7 @@ const model = z.object({
   reflect_response: z.object({ based_on: z.object({ world: z.array(link).min(1).max(32) }) }),
 });
 
-async function citations(request: Request, bank: string, page: Page) {
+export async function citations(request: Request, bank: string, page: Page) {
   if (page.failed) return;
   const data = model.parse(await request("GET", "/mental-models/" + page.modelId + "?detail=full", undefined, 750));
   const text = data.content.trim();

@@ -45,7 +45,7 @@ const node = z.object({ id: z.string(), name: z.string(), tags: z.array(z.string
 const hits = z.object({ results: z.array(z.object({ id: z.string(), name: z.string(), snippet: z.string() })) });
 
 export function topicBank(baseURL: string, apiKey: string | undefined, bank: string, settleMs = 120_000, options?: PageOptions,
-  candidateTokens: number = recallOptions.max_tokens) {
+  candidateTokens: number = recallOptions.max_tokens, denied?: () => Promise<Set<string>>) {
   if (!Number.isSafeInteger(candidateTokens) || candidateTokens <= 0) throw new RangeError("Invalid recall budget");
   const current = options?.pageMode === "current";
   const compactChars = current ? 0 : options?.compactPageChars ?? 0;
@@ -215,7 +215,7 @@ export function topicBank(baseURL: string, apiKey: string | undefined, bank: str
     // A follow-up switches ranking within the same partition. Snapshots keep their own budget.
     const options = mode === "snapshot" ? { budget: "low", max_tokens: 900 } :
       expand ? { ...recallOptions, prefer_observations: false } : { ...recallOptions, max_tokens: candidateTokens };
-    return decodeEvidence(await request("POST", "/memories/recall", { query, ...options }, 3000, signal), mode === "history");
+    return decodeEvidence(await request("POST", "/memories/recall", { query, ...options }, 3000, signal), mode === "history", await denied?.());
   };
 
   const searchNotes: MemoryStore["searchNotes"] = async (query, tags, signal) => {

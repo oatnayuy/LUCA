@@ -1,3 +1,4 @@
+import { memoryVisible } from "../db/schema";
 import { memoryKey, memoryWriteLock } from "../memory/scope";
 import { and, asc, eq, exists, gt, inArray, lt } from "drizzle-orm";
 import type Redis from "ioredis";
@@ -56,7 +57,7 @@ export async function runIdleCompaction(options: IdleCompactionOptions) {
       const [latest] = await db.select().from(sessions).where(eq(sessions.id, session.id));
       if (!latest || !await available(latest)) { result.busy++; continue; }
       const rows = await db.select().from(messages).where(and(eq(messages.sessionId, session.id),
-        eq(messages.isCompacted, false))).orderBy(asc(messages.seq));
+        memoryVisible, eq(messages.isCompacted, false))).orderBy(asc(messages.seq));
       let skipped = false;
       const updated = await compact(db, session, { estimatedTokens: session.lastEstimatedTokens, rows }, {
         threshold, keepRecentTokens: options.keepRecentTokens, memory,

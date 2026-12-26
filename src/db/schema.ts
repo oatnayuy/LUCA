@@ -169,3 +169,26 @@ export const proactiveDeliveries = pgTable("proactive_deliveries", {
   uniqueIndex("proactive_delivery_once").on(t.followUpId, t.revision),
   index("proactive_delivery_time").on(t.deliveredAt),
 ]);
+
+// Keep the transcript intact. These rows only control use by the assistant.
+export const memoryMasks = pgTable("memory_masks", {
+  messageId: uuid("message_id").primaryKey().references(() => messages.id, { onDelete: "cascade" }),
+});
+export const memoryVisible = sql`not exists (select 1 from memory_masks where message_id = ${messages.id})`;
+
+export type ErasureTarget = { document: string; unit: string; message: string; digest: string; style?: string[];
+  // Persist offsets and a fingerprint only. The original chat is never rewritten.
+  refresh?: { page: string; model: string; operation: string }[];
+  edit?: { start: number; end: number; hash: string; session: string; at: string; unit?: string };
+};
+export const erasures = pgTable("memory_erasures", {
+  id: uuid().primaryKey(),
+  bank: text().notNull(),
+  session: uuid().notNull(),
+  version: text().notNull(),
+  through: bigint({ mode: "bigint" }).notNull(),
+  state: text({ enum: ["preview", "pending", "partial", "verified", "isolated"] }).notNull(),
+  targets: jsonb().$type<ErasureTarget[]>().notNull(),
+  pages: jsonb().$type<string[]>().notNull(),
+  ...timestamps(),
+}, t => [index("erasure_bank").on(t.bank, t.through)]);

@@ -1,3 +1,4 @@
+import { blocked } from "../barrier";
 import { z } from "zod";
 import type { Evidence } from "../store";
 import { renderEvidence } from "../recall";
@@ -6,6 +7,7 @@ import { publicMemory } from "../evidence";
 export const topicTag = /^topic:(?:communication:)?[a-f0-9-]{36}$/;
 
 const fact = z.object({
+  id: z.string().optional(), document_id: z.string().nullish(),
   text: z.string().transform(publicMemory), mentioned_at: z.string().nullish(), type: z.string().nullish(),
   tags: z.array(z.string()).nullish(), entities: z.array(z.string()).nullish(), source_fact_ids: z.array(z.string()).nullish(),
 });
@@ -24,9 +26,15 @@ function line(row: z.infer<typeof fact>) {
 }
 
 // Only follow links attached to an observation returned by the scoped request.
-export function decodeEvidence(data: unknown, history = false): Evidence[] {
+export function decodeEvidence(data: unknown, history = false, denied?: Set<string>): Evidence[] {
   const { results, source_facts } = response.parse(data);
-  const visible = (row: z.infer<typeof fact>) => !row.tags?.some(tag =>
+  const allowed = (row: z.infer<typeof fact>) => !denied?.size || (row.type === "observation"
+    ? !!row.source_fact_ids?.length && row.source_fact_ids.every(id => {
+        const doc = source_facts?.[id]?.document_id;
+        return doc && !blocked(denied, doc, id, source_facts![id].text);
+      })
+    : !!row.document_id && !blocked(denied, row.document_id, row.id, row.text));
+  const visible = (row: z.infer<typeof fact>) => allowed(row) && !row.tags?.some(tag =>
     /^(withdrawn|duplicate|hypothesis):/.test(tag) || (!history && /^past:/.test(tag)));
   const ranked = results.filter(row => row.text && visible(row) && !row.source_fact_ids?.some(id => source_facts?.[id] && !visible(source_facts[id])));
   const priority = (row: z.infer<typeof fact>) => row.tags?.some(t => t.startsWith("weak:")) ? 1 : 0;

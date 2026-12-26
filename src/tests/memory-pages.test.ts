@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { connectDatabase } from "../db";
+import { afterAll, expect, test } from "bun:test";
 import { asSchema } from "ai";
 import { createMemoryPages, folders } from "../memory/pages";
 import { memoryOrganizer } from "../memory/pages/organizer";
@@ -7,6 +8,8 @@ import { memoryKey } from "../memory/scope";
 import { add, fact, fixtures, mainScope, script, select } from "./memoryPagesFixture";
 
 const fixture = fixtures();
+const { db, close } = connectDatabase(process.env.TEST_DATABASE_URL ?? "postgres://luca:luca@127.0.0.1:15491/luca");
+afterAll(close);
 async function audit(f: ReturnType<typeof fixture>, complete = true, accurate = true) {
   const { prefix, redis, baseURL } = f.options;
   const bank = memoryKey(prefix, mainScope);
@@ -18,7 +21,7 @@ async function audit(f: ReturnType<typeof fixture>, complete = true, accurate = 
       message: r.metadata.message_id, session: r.metadata.session_id, text: r.text })) };
   await redis.eval("return redis.call('rpush',KEYS[1],ARGV[1])", 1, prefix + ":topics:" + bank + ":pages", JSON.stringify(job));
   const model = script({ complete, accurate });
-  await memoryOrganizer({ db: null!, baseURL }, prefix, redis, model, () => {}).step(bank);
+  await memoryOrganizer({ db, baseURL }, prefix, redis, model, () => {}).step(bank);
   expect(model.doGenerateCalls).toHaveLength(1);
 }
 
@@ -379,7 +382,7 @@ test("only classified changes can explain native staleness, even outside ranked 
     const enqueue = (row: object) => redis.eval("return redis.call('rpush',KEYS[1],ARGV[1])", 1,
       root + ":pages", JSON.stringify(row));
     const worker = (model: ReturnType<typeof script>) =>
-      memoryOrganizer({ db: null!, baseURL }, prefix, redis, model, () => {}).step(bank);
+      memoryOrganizer({ db, baseURL }, prefix, redis, model, () => {}).step(bank);
     await enqueue(job);
     const plan = script({ ...decline, action: "unrelated", unaffected: [page.pageId], excluded: [] });
     await worker(plan);
@@ -456,7 +459,7 @@ test("bounded page progress requires the exact previous count and tied head, eve
       await redis.eval("return redis.call('rpush',KEYS[1],ARGV[1])", 1, root + ":pages", JSON.stringify(job));
       expect(await read()).toMatchObject({ status: "facts" });
       const plan = script({ ...decline, action: "unrelated", unaffected: ids, excluded: [], required: [2] });
-      await memoryOrganizer({ db: null!, baseURL }, prefix, redis, plan, () => {}).step(bank);
+      await memoryOrganizer({ db, baseURL }, prefix, redis, plan, () => {}).step(bank);
       expect(plan.doGenerateCalls).toHaveLength(1);
     };
     f.first()[4].children[0].is_stale = true;

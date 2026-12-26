@@ -1,3 +1,5 @@
+import { eraser } from "./forget";
+import { staleInputs } from "./barrier";
 import type { LanguageModel } from "ai";
 import type Redis from "ioredis";
 import { untilAborted } from "../llm/abort";
@@ -29,6 +31,7 @@ function forStorage({ text, entities, source: { id, sessionId, timestamp } }: Fa
 }
 
 export function createMemoryService({ adapter, prefix, redis, model, topics, organizer }: MemoryOptions) {
+  const deletion = organizer && eraser(organizer, prefix, redis, model);
   const store = (scope: MemorySession) => adapter(memoryKey(prefix, scope));
   const queue = topicQueue(redis, prefix, partition => {
     const storage = adapter(partition);
@@ -47,10 +50,15 @@ export function createMemoryService({ adapter, prefix, redis, model, topics, org
         })));
       },
     };
-  }, { ...topics, organizer: organizer && memoryOrganizer(organizer, prefix, redis, model,
+  }, { ...topics, stale: organizer && ((bank, turns) => staleInputs(organizer.db, bank, turns)),
+    organizer: organizer && memoryOrganizer(organizer, prefix, redis, model,
     (...args) => memory.ingestTurnAsync(...args)) });
 
   const memory: MemoryProvider = {
+    ...(deletion && { async forget(owner, id, text, signal, check) {
+      await queue.flush(memoryKey(prefix, owner));
+      return deletion.forget(owner, id, text, signal, check);
+    } }),
     async recall(scope, query, history, expand, throwOnError) {
       try {
         return publicMemory(await recallContext(store(scope), query, history, expand));
@@ -85,5 +93,8 @@ export function createMemoryService({ adapter, prefix, redis, model, topics, org
   };
 
   const recover = topics?.recover;
-  return { ...memory, startTopicProcessing: () => queue.start(recover && (() => recover(memory.ingestTurnAsync))), drain: queue.drain };
+  return { ...memory, startTopicProcessing: () => queue.start(async () => {
+    await recover?.(memory.ingestTurnAsync);
+    await deletion?.recover();
+  }), drain: queue.drain };
 }

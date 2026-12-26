@@ -8,7 +8,7 @@ By default, the main session accepts user requests and application events. Side 
 
 ## Scheduling
 
-**User requests.** The agent can call `schedule_follow_up` for an explicit request in the current turn. A simple reminder uses the supplied text directly. The agent can list active items in the session with `list_follow_ups` and cancel one with `cancel_follow_up`. Fixed intervals range from 60 seconds to 365 days. If downtime spans several intervals, the worker runs the overdue item once and advances to the next future occurrence.
+**User requests.** The agent can call `schedule_follow_up` for an explicit request in the current turn. A simple reminder uses the supplied text directly. The agent can list active items in the session with `list_follow_ups` and cancel one with `cancel_follow_up`. To move a user reminder, list it in the same turn and call `reschedule_follow_up` with its ID, revision, new time and the current request. This updates one ready reminder in the original session and preserves its interval. Old jobs and stale revisions cannot apply another change. Only a `rescheduled` result confirms a move. Separate cancel and create requests still commit independently. Fixed intervals range from 60 seconds to 365 days. If downtime spans several intervals, the worker runs the overdue item once and advances to the next future occurrence.
 
 **Application events.** Use the [trigger queue](../src/proactive/triggers.ts) to submit an event. The event key identifies one occurrence within a namespace and session. Reuse it when retrying that occurrence.
 

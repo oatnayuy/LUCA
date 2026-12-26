@@ -1,4 +1,4 @@
-import { screenCare } from "../proactive/care";
+import { careRecovery, screenCare } from "../proactive/care";
 import { parseProactiveConfig } from "../proactive/config";
 import { parseDreamConfig } from "../memory/dreaming/config";
 import { recordSources, sourceOrder } from "../memory/dreaming/sources";
@@ -29,6 +29,8 @@ export function inferenceServices(env: WorkerEnv, redis: Redis, db?: Database) {
     organizer: db && { db, baseURL: env.HINDSIGHT_BASE_URL, apiKey: env.HINDSIGHT_API_KEY },
     adapter, topics: db ? {
       record: dreamConfig.enabled ? recordSources(db, dreamConfig.scopes) : undefined,
+      recover: proactive.enabled && proactive.discovery?.enabled && proactive.discovery.mode === "care"
+        ? careRecovery(db, env.REDIS_PREFIX) : undefined,
       onRetention: proactive.discovery?.mode === "care" ? screenCare(db, env.REDIS_PREFIX, models.discovery, proactive.timeZone) : undefined,
     } : undefined,
     prefix: env.REDIS_PREFIX, redis, model: models.gate,

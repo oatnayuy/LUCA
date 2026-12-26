@@ -16,7 +16,9 @@ export type MemoryOptions = {
   adapter: MemoryAdapter;
   prefix: string;
   redis: Pick<Redis, "get" | "eval">;
-  topics?: Omit<QueueOptions, "organizer">;
+  topics?: Omit<QueueOptions, "organizer"> & {
+    recover?: (ingest: MemoryProvider["ingestTurnAsync"]) => Promise<void>;
+  };
   organizer?: OrganizerConfig;
   model: LanguageModel;
 };
@@ -82,5 +84,6 @@ export function createMemoryService({ adapter, prefix, redis, model, topics, org
     async flush(scope) { await queue.flush(memoryKey(prefix, scope)); },
   };
 
-  return { ...memory, startTopicProcessing: queue.start, drain: queue.drain };
+  const recover = topics?.recover;
+  return { ...memory, startTopicProcessing: () => queue.start(recover && (() => recover(memory.ingestTurnAsync))), drain: queue.drain };
 }

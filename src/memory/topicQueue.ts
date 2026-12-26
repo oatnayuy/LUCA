@@ -286,9 +286,9 @@ export function topicQueue(redis: Pick<Redis, "eval">, prefix: string, processor
       });
       writes.set(partition, job);
     },
-    start() {
+    start(recover?: () => Promise<void>) {
       const timer = setInterval(() => {
-        polling ??= Promise.all([tick(legacyDue, run), tick(due, run)]).then(() => {})
+        polling ??= Promise.all([tick(legacyDue, run), tick(due, run), recover?.()]).then(() => {})
           .catch(() => console.warn("memory_topic_poll_failed")).finally(() => { polling = undefined; });
         if (organizer) organizing ??= Promise.all([
           organizer.recover(), tick(root + "pages:due", organizer.step),

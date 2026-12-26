@@ -1,5 +1,5 @@
 import { generateText, Output, stepCountIs } from "ai";
-import { and, asc, desc, eq, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { z } from "zod";
 import { originalUserText, untrusted } from "../context/untrusted";
@@ -10,6 +10,7 @@ import { measureGeneration, type ModelV4 } from "../llm/provider";
 import type { MemoryProvider, MemorySession } from "../memory/interface";
 import type { ProactiveConfig } from "./config";
 import { discoverable, discovery, type DiscoveryTurn, type History } from "./discovery";
+import { screenTimeoutMs } from "./care";
 import { discoverCare } from "./careDiscovery";
 import { wallTime } from "./discoveryTime";
 
@@ -112,7 +113,8 @@ export async function pendingDiscovery(db: Database, prefix: string, config: Pro
   return db.select({ sessionId: discoveryTurns.sessionId }).from(discoveryTurns)
     .innerJoin(sessions, eq(sessions.id, discoveryTurns.sessionId))
     .where(and(eq(discoveryTurns.care, settings.mode === "care"),
-      settings.mode === "care" ? isNotNull(discoveryTurns.careAllowed) : undefined,
+      settings.mode === "care" ? or(isNotNull(discoveryTurns.careAllowed),
+        lt(discoveryTurns.queuedAt, new Date(+now - screenTimeoutMs))) : undefined,
       eq(discoveryTurns.namespace, prefix), isNull(discoveryTurns.processedAt), inArray(sessions.scopeType, scopes)))
     .groupBy(discoveryTurns.sessionId)
     .having(sql`count(*) >= ${settings.batchSize} or max(${discoveryTurns.queuedAt}) <= ${cutoff.toISOString()}::timestamptz`)

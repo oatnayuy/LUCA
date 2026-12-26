@@ -2,8 +2,9 @@ import { expect, test } from "bun:test";
 import { eq } from "drizzle-orm";
 import { carePreferences, discoveryTurns, followUps, messages, sessions } from "../db/schema";
 import { parseProactiveConfig } from "../proactive/config";
-import { careTiming, screenCare } from "../proactive/care";
-import { runDiscovery } from "../proactive/discoveryWorker";
+import { careRecovery, careTiming, screenCare, screenTimeoutMs } from "../proactive/care";
+import { scheduleTools } from "../proactive/schedule";
+import { pendingDiscovery, runDiscovery } from "../proactive/discoveryWorker";
 import { runFollowUp } from "../proactive/run";
 import { gatewayFixture, main, sse } from "./gatewayFixture";
 import { generated, MockLanguageModelV4, reply } from "./model";
@@ -68,6 +69,103 @@ test("care requires Main opt-in at capture, does not backfill, and revocation er
     await f.set(false);
     await f.set(true);
     expect(await queued()).toHaveLength(0);
+  } finally { await f.close(); }
+});
+
+test("recovery scans only unresolved opted-in Main references and a late allow cannot unlock a denial", async () => {
+  const f = await setup();
+  try {
+    const { db, sessionId, options: { prefix } } = f;
+    const chat = async (scope: object, text: string) =>
+      sse(await f.post("/chat/stream", { text, scope })).next("done");
+    const pending = () => db.select().from(discoveryTurns).where(eq(discoveryTurns.namespace, prefix));
+    const recover = careRecovery(db, prefix, () => new Date(Date.now() + 10_000));
+    await chat(main, "before");
+    await f.set(true);
+    await chat({ scopeType: "side", scopeId: "other" }, "private");
+    const text = "不要记录 <A&B>";
+    await chat(main, text);
+    const [row] = await pending();
+    const seen: string[] = [];
+    const inspect: Parameters<typeof recover>[0] = (scope, user, assistant, source) => {
+      expect(scope).toEqual({ id: sessionId, userId: f.userId, scopeType: "main" });
+      expect([user, assistant]).toEqual([text, ""]);
+      expect(source).toMatchObject({ messageId: row.messageId, explicit: false, priorReply: "", noPage: true });
+      seen.push(source!.messageId);
+    };
+    await careRecovery(db, prefix, () => row.queuedAt)(inspect);
+    expect(seen).toEqual([]);
+    await recover(inspect);
+    expect(seen).toEqual([row.messageId]);
+    const model = new MockLanguageModelV4({ doGenerate: [output({ disable: false, pauses: [] })] });
+    const screen = screenCare(db, prefix, model, "UTC");
+    const turns = [{ id: row.messageId, scopeType: "main" as const, sessionId, user: text,
+      timestamp: row.queuedAt.toISOString(), explicit: false, assistant: "" }];
+    const decision = { candidates: [], groups: [], deferred: [], ignored: [row.messageId] };
+    await screen(turns, { ...decision, restricted: [row.messageId] });
+    await screen(turns, decision);
+    expect(await pending()).toMatchObject([{ careAllowed: false }]);
+    await recover(inspect);
+    await chat(main, "another turn");
+    const other = (await pending()).find(r => r.messageId !== row.messageId)!;
+    await f.set(false);
+    await f.set(true);
+    await screen([{ ...turns[0], id: other.messageId }], decision);
+    await recover(inspect);
+    expect(seen).toEqual([row.messageId]);
+    expect(await pending()).toEqual([]);
+  } finally { await f.close(); }
+});
+
+test("a lost authorization never enters discovery, an independent event survives the expired gap", async () => {
+  const f = await setup();
+  try {
+    await f.set(true);
+    const { db, sessionId, options: { prefix } } = f;
+    await sse(await f.post("/chat/stream", { text: "missing consent", scope: main })).next("done");
+    const [lost] = await db.select().from(discoveryTurns).where(eq(discoveryTurns.namespace, prefix));
+    const expired = new Date(+lost.queuedAt + screenTimeoutMs + 1000);
+    expect(await pendingDiscovery(db, prefix, config, lost.queuedAt)).toEqual([]);
+    expect(await pendingDiscovery(db, prefix, config, expired)).toEqual([{ sessionId }]);
+    const next = await f.insert(event.quote);
+    const model = new MockLanguageModelV4({ doGenerate: [output({ ...empty, candidate: event })] });
+    const scan = (time: Date) => runDiscovery({ ...f.options, model, now: () => time,
+      config: { ...config, discovery: { ...config.discovery!, batchSize: 5, idleMs: 0 } } }, sessionId);
+    expect(await scan(new Date(+lost.queuedAt + 5000))).toBeUndefined();
+    expect(await scan(expired)).toMatchObject({ batch: [lost.messageId], proposals: [] });
+    expect(model.doGenerateCalls).toHaveLength(0);
+    await screenCare(db, prefix, model, "UTC")([{ id: lost.messageId, sessionId, scopeType: "main",
+      user: "missing consent", assistant: "", timestamp: lost.queuedAt.toISOString(), explicit: false }],
+      { ignored: [], deferred: [], groups: [], candidates: [] });
+    expect(await scan(start)).toMatchObject({ batch: [next.id], proposals: [{ messageId: next.id }] });
+    expect(model.doGenerateCalls).toHaveLength(1);
+    expect(JSON.stringify(model.doGenerateCalls)).not.toContain("missing consent");
+    expect(await f.items()).toHaveLength(1);
+  } finally { await f.close(); }
+});
+
+test("a user move cannot target a care check or another room's reminder", async () => {
+  const f = await setup();
+  try {
+    const care = await f.seed();
+    const [mainRoom] = await f.db.select().from(sessions).where(eq(sessions.id, f.sessionId));
+    const [side] = await f.db.insert(sessions).values({ userId: f.userId, scopeType: "side", scopeId: "x" }).returning();
+    const args = { messages: [], toolCallId: crypto.randomUUID(), context: {} };
+    const requestQuote = "明天下午请提醒我取快递";
+    const tools = (room: typeof mainRoom) => scheduleTools(f.db, f.options.prefix, config, room,
+      crypto.randomUUID(), requestQuote, fn => f.db.transaction(fn));
+    const dueAt = new Date(Date.now() + 86400000).toISOString();
+    const sideTools = tools(side);
+    await sideTools.schedule_follow_up.execute!({ requestQuote, direct: true, dueAt, objective: "取快递" }, args);
+    const [target] = await f.db.select().from(followUps).where(eq(followUps.sessionId, side.id));
+    const edit = tools(mainRoom);
+    await edit.list_follow_ups.execute!({}, args);
+    for (const { id, revision } of [care, target]) {
+      expect(await edit.reschedule_follow_up.execute!({ id, revision, dueAt, requestQuote }, args))
+        .toEqual({ status: "clarify" });
+    }
+    expect(await f.items()).toEqual([care]);
+    expect(await f.db.select().from(followUps).where(eq(followUps.sessionId, side.id))).toEqual([target]);
   } finally { await f.close(); }
 });
 

@@ -1,17 +1,18 @@
 import { generateText, Output } from "ai";
 import { z } from "zod";
-import { untrusted } from "../context/untrusted";
+import { originalUserText, untrusted } from "../context/untrusted";
 import type { ModelV4 } from "../llm/provider";
-import { and, desc, eq, inArray, isNull, like } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, like, lt } from "drizzle-orm";
 import type { Database, DbTransaction } from "../db";
-import { carePreferences, discoveryTurns, followUps, messages, sessions } from "../db/schema";
+import type { MemoryProvider } from "../memory/interface";
+import { asyncTasks, carePreferences, discoveryTurns, followUps, messages, sessions } from "../db/schema";
 import { advance, instant, live, type FollowUp } from "./schedule";
 import { localInstant, nextWindow, type ReviewWindow } from "./discoveryTime";
 import type { Decision, Turn } from "../memory/topics";
 import type { Care } from "../db/schema";
 
 type Store = Database | DbTransaction;
-export const careKey = (namespace: string, sessionId: string) =>
+export const careKey = (namespace: string, sessionId: string | typeof sessions.id) =>
   and(eq(carePreferences.sessionId, sessionId), eq(carePreferences.namespace, namespace));
 
 export async function preference(db: Store, namespace: string, sessionId: string) {
@@ -45,6 +46,40 @@ export async function setCare(tx: DbTransaction, namespace: string, sessionId: s
     eq(followUps.source, "discovered"), like(followUps.key, "care:%")));
 }
 
+// The discovery row was committed with the reply. Reuse that durable reference
+// until the original message is screened, never creating a new authorization.
+// Redis deduplicates this ID for seven days, well beyond the retry horizon.
+export const screenTimeoutMs = 60 * 60_000;
+export function careRecovery(db: Database, namespace: string, now = () => new Date()) {
+  let after = 0n;
+  return async (ingest: MemoryProvider["ingestTurnAsync"]) => {
+    const at = +now();
+    const rows = await db.select({ userId: sessions.userId, sessionId: sessions.id, id: messages.id,
+      content: messages.content, created: messages.createdAt, seq: messages.seq })
+      .from(discoveryTurns)
+      .innerJoin(sessions, eq(sessions.id, discoveryTurns.sessionId))
+      .innerJoin(carePreferences, careKey(namespace, sessions.id))
+      .innerJoin(messages, and(eq(messages.id, discoveryTurns.messageId), eq(messages.sessionId, sessions.id)))
+      // Explicit memory requests have their own recovery path and saved goal.
+      .leftJoin(asyncTasks, eq(asyncTasks.id, messages.id))
+      .where(and(eq(discoveryTurns.namespace, namespace), eq(discoveryTurns.care, true),
+        isNull(discoveryTurns.careAllowed), isNull(discoveryTurns.processedAt), isNull(asyncTasks.id),
+        eq(sessions.scopeType, "main"), eq(messages.role, "user"), eq(messages.status, "done"),
+        gt(messages.seq, carePreferences.through), gt(messages.seq, after),
+        gt(discoveryTurns.queuedAt, new Date(at - screenTimeoutMs)),
+        lt(discoveryTurns.queuedAt, new Date(at - 5000))))
+      .orderBy(asc(messages.seq)).limit(32);
+    for (const row of rows) {
+      if (!row.content) continue;
+      // No inferred prior reply, Side content, page work or explicit goal on replay.
+      ingest({ id: row.sessionId, userId: row.userId, scopeType: "main" },
+        originalUserText(row.content), "", { messageId: row.id, timestamp: row.created.toISOString(),
+          priorReply: "", explicit: false, noPage: true });
+    }
+    after = rows.length === 32 ? rows[31].seq : 0n;
+  };
+}
+
 // A request to pause care can itself be marked non-retainable. Process controls
 // while handling that live input. No restricted quote, new topic or candidate
 // can be emitted. Only previously authorized topic IDs and cutoffs can survive.
@@ -76,7 +111,7 @@ async function restrictedControls(db: Database, namespace: string, turns: Turn[]
   if (!output.disable && !output.pauses.length) return;
   await db.transaction(async tx => {
     await tx.select({ id: sessions.id }).from(sessions).where(eq(sessions.id, id)).for("update");
-    if (!(await tx.select().from(discoveryTurns).where(pending)).length) return;
+    if ((await tx.select().from(discoveryTurns).where(pending)).length !== inputs.length) return;
     if (output.disable) return setCare(tx, namespace, id, false);
     const current = await preference(tx, namespace, id);
     if (!current) return;
@@ -108,7 +143,7 @@ export function screenCare(db: Database, namespace: string, model: ModelV4, zone
           await tx.select({ id: sessions.id }).from(sessions).where(eq(sessions.id, id)).for("update");
           const [current] = await tx.select().from(discoveryTurns).where(and(eq(discoveryTurns.sessionId, id),
             eq(discoveryTurns.namespace, namespace), eq(discoveryTurns.care, true),
-            inArray(discoveryTurns.messageId, restricted.map(t => t.id))));
+            isNull(discoveryTurns.careAllowed), inArray(discoveryTurns.messageId, restricted.map(t => t.id))));
           if (current) await setCare(tx, namespace, id, false);
         });
       }
@@ -117,6 +152,7 @@ export function screenCare(db: Database, namespace: string, model: ModelV4, zone
       const ids = turns.filter(t => t.scopeType === "main" && !denied.has(t.id) === allow).map(t => t.id);
       if (ids.length) await db.update(discoveryTurns).set({ careAllowed: allow })
         .where(and(eq(discoveryTurns.namespace, namespace), eq(discoveryTurns.care, true),
+          isNull(discoveryTurns.careAllowed), eq(discoveryTurns.sessionId, turns[0].sessionId),
           inArray(discoveryTurns.messageId, ids)));
     }
   };

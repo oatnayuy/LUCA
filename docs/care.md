@@ -14,7 +14,14 @@ clears queued care turns, preferences and candidate details, including during in
 chat history, delivery receipts, ordinary memory or explicit reminders. A request to stop in Main is
 interpreted by the discovery model after batching. Use the API for immediate, deterministic revocation.
 
-The worker waits for the existing memory queue to screen Main input. A restricted or deferred
+The worker waits for the existing memory queue to screen Main input.
+For opted-in Main turns missing a decision after five seconds, the gateway retries normal
+ingestion from the existing discovery reference. The message ID deduplicates queue writes.
+Recovery uses the user message only, without assistant context or page requests.
+Explicit memory tasks retain their own recovery path. A decision is final for that reference.
+If still unresolved after an hour, discovery discards the prefix through that gap without
+model input, retires affected check-ins and considers later turns in a separate batch.
+Revoking consent removes outstanding references. A restricted or deferred
 turn suppresses that batch and retires open care checks conservatively, leaving explicit reminders alone.
 A restricted live turn can still switch care off or pause an already approved topic through
 a control-only decision. It cannot supply a new topic or quote. No pause can be saved for an

@@ -6,7 +6,7 @@ import type { Database, DbTransaction } from "../db";
 import { carePreferences, discoveryTurns, followUps, messages, sessions, type Session } from "../db/schema";
 import { measureGeneration, type ModelV4 } from "../llm/provider";
 import { advance, live, instant } from "./schedule";
-import { careKey, careTiming, isCare, matches, mutedTopics, preference, retireCare, setCare } from "./care";
+import { careKey, careTiming, isCare, matches, mutedTopics, preference, retireCare, screenTimeoutMs, setCare } from "./care";
 import type { ProactiveConfig } from "./config";
 import { localInstant } from "./discoveryTime";
 
@@ -58,14 +58,19 @@ export async function discoverCare(options: Options, session: Session, now: Date
   }
   const pending = and(eq(discoveryTurns.sessionId, id), eq(discoveryTurns.namespace, prefix),
     eq(discoveryTurns.care, true), isNull(discoveryTurns.processedAt));
-  const rows = await db.select({ seq: messages.seq, id: messages.id, at: messages.createdAt,
+  const batchRows = await db.select({ seq: messages.seq, id: messages.id, at: messages.createdAt,
     text: sql<string | null>`case when ${discoveryTurns.careAllowed} then ${messages.content} end`,
     allowed: discoveryTurns.careAllowed, queued: discoveryTurns.queuedAt }).from(discoveryTurns)
     .innerJoin(messages, eq(discoveryTurns.messageId, messages.id))
     .where(and(pending, eq(messages.sessionId, id), eq(messages.role, "user"), gt(messages.seq, pref.through)))
     .orderBy(asc(messages.seq)).limit(settings.batchSize);
-  if (!rows.length || rows.some(r => r.allowed === null) ||
-      (rows.length < settings.batchSize && rows.some(r => +r.queued + settings.idleMs > +now))) return;
+  // Never infer permission from age. Retire the prefix ending at the missing
+  // decision as a gap, leaving later independent turns for a fresh batch.
+  const missing = batchRows.findIndex(r => r.allowed === null);
+  if (missing >= 0 && +batchRows[missing].queued + screenTimeoutMs > +now) return;
+  const rows = missing < 0 ? batchRows : batchRows.slice(0, missing + 1);
+  if (!rows.length || (missing < 0 && rows.length < settings.batchSize &&
+      rows.some(r => +r.queued + settings.idleMs > +now))) return;
   const turns = rows.map((r, i) => ({ turn: i + 1, at: localInstant(r.at, config.timeZone),
     text: originalUserText(r.text ?? "") }));
   const all = await items(db, prefix, id);
@@ -93,6 +98,11 @@ export async function discoverCare(options: Options, session: Session, now: Date
     const current = await preference(tx, prefix, id);
     if (!current || current.through !== pref.through ||
         JSON.stringify(current.muted) !== JSON.stringify(pref.muted)) return false;
+    if (missing >= 0) {
+      const [unresolved] = await tx.select({ id: discoveryTurns.messageId }).from(discoveryTurns)
+        .where(and(pending, eq(discoveryTurns.messageId, rows[missing].id), isNull(discoveryTurns.careAllowed))).for("update");
+      if (!unresolved) return false;
+    }
     const claimed = await tx.delete(discoveryTurns).where(and(pending, inArray(discoveryTurns.messageId, batch)))
       .returning({ id: discoveryTurns.messageId });
     if (claimed.length !== batch.length) throw Error("Care input changed");

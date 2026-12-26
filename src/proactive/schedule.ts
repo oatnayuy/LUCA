@@ -50,9 +50,13 @@ export function scheduleTools(db: Database, namespace: string, config: Proactive
   messageId: string, text: string, write: <T>(run: (tx: DbTransaction) => Promise<T>) => Promise<T>): ToolSet {
   if (!enabled(config, session)) return {};
   const available = live(namespace, session.id);
+  // Bind a change to the version actually shown in this turn. A repeated list
+  // must not silently rebase a stale request onto a concurrent edit.
+  const listed = new Map<string, number>();
+  const moving = new Set<string>();
   return {
     schedule_follow_up: tool({
-      description: "Only for an explicit request in the current user turn to remind them or do work later. " +
+      description: "Create NEW reminders or work only on explicit request this turn. For a time change use reschedule_follow_up instead. " +
         "Use the current UTC timestamp and user timezone " + config.timeZone + ". Ask if time is unclear. " +
         "For simple reminders set direct=true and objective to the exact reminder body. Otherwise specify the work. " +
         "Copy the full request into requestQuote. On clarify, ask for a standalone request. " +
@@ -60,6 +64,7 @@ export function scheduleTools(db: Database, namespace: string, config: Proactive
       inputSchema: z.strictObject({ dueAt: instant, objective, direct: z.boolean(),
         requestQuote: z.string().trim().min(2).max(500), intervalSeconds: interval.optional() }),
       async execute(input, { abortSignal }) {
+        if (moving.size) return { status: "change_only" };
         const dueAt = new Date(input.dueAt);
         if (!text.includes(input.requestQuote) || dueAt.getTime() <= Date.now()) return { status: "clarify" };
         return write(async tx => {
@@ -77,18 +82,43 @@ export function scheduleTools(db: Database, namespace: string, config: Proactive
       },
     }),
     list_follow_ups: tool({
-      description: "List active scheduled and discovered follow-ups in this conversation for inspection or cancellation.",
+      description: "List active scheduled and discovered follow-ups in this conversation for inspection, time changes or cancellation.",
       inputSchema: z.strictObject({}),
       async execute() {
-        const rows = await db.select({ id: followUps.id, source: followUps.source, objective: followUps.objective, dueAt: followUps.dueAt })
+        const rows = await db.select({ id: followUps.id, source: followUps.source, objective: followUps.objective,
+          dueAt: followUps.dueAt, revision: followUps.revision })
           .from(followUps).where(available).orderBy(asc(followUps.nextAt)).limit(20);
+        for (const row of rows) if (row.source === "user" && !listed.has(row.id)) listed.set(row.id, row.revision);
         return untrusted(JSON.stringify(rows));
       },
     }),
+    reschedule_follow_up: tool({
+      description: "Move a user reminder to a new future time in ONE call, keeping its body and repeat interval. " +
+        "List first. Use the unique source=user id and revision. Copy the explicit current request verbatim. " +
+        "Use " + config.timeZone + " local time unless specified. Ask if ambiguous. Never cancel or create as a fallback.",
+      inputSchema: z.strictObject({ id: z.uuid(), revision: z.int().nonnegative(), dueAt: instant,
+        requestQuote: z.string().trim().min(2).max(500) }),
+      async execute({ id, revision, dueAt, requestQuote }, { abortSignal }) {
+        moving.add(id);
+        const at = new Date(dueAt);
+        if (!text.includes(requestQuote) || listed.get(id) !== revision || !(+at > Date.now())) return { status: "clarify" };
+        return write(async tx => {
+          abortSignal?.throwIfAborted();
+          const [row] = await tx.update(followUps).set({ ...advance(), dueAt: at, nextAt: at })
+            .where(and(available, eq(followUps.id, id), eq(followUps.source, "user"), eq(followUps.state, "ready"),
+              eq(followUps.revision, revision), sql`${followUps.dueAt} <> ${at.toISOString()}::timestamptz`,
+              sql`${at.toISOString()}::timestamptz > clock_timestamp()`))
+            .returning({ id: followUps.id, revision: followUps.revision, intervalSeconds: followUps.intervalSeconds });
+          abortSignal?.throwIfAborted();
+          return row ? { status: "rescheduled", ...row, dueAt: at.toISOString() } : { status: "not_changed" };
+        });
+      },
+    }),
     cancel_follow_up: tool({
-      description: "Cancel one uniquely identified follow-up when the user explicitly asks. List first. A request to stop check-ins only concerns discovered items. Never cancel a user reminder unless explicitly revoked.",
+      description: "Stop one uniquely identified follow-up on explicit request. Never for a time change, even if the old time is revoked. List first. A request to stop check-ins only concerns discovered items. Never cancel a user reminder unless explicitly revoked.",
       inputSchema: z.strictObject({ id: z.uuid(), requestQuote: z.string().trim().min(2).max(500) }),
       async execute({ id, requestQuote }, { abortSignal }) {
+        if (moving.has(id)) return { status: "change_only" };
         if (!text.includes(requestQuote)) return { status: "clarify" };
         return write(async tx => {
           abortSignal?.throwIfAborted();

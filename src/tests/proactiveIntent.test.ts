@@ -101,14 +101,21 @@ async function sessionFixture() {
   const sessionId = session.id;
   const memory = { async getSnapshot() { return ""; }, async recall() { return ""; } };
   const rows = () => db.select().from(followUps).where(eq(followUps.sessionId, sessionId));
-  async function turn(content: string) {
+  async function turn(content: string, failCommit = false) {
     const [m] = await db.insert(messages).values({ sessionId, role: "user", status: "done", content }).returning();
-    const tools = scheduleTools(db, prefix, config, session, m.id, content, fn => db.transaction(fn));
+    const tools = scheduleTools(db, prefix, config, session, m.id, content, fn => db.transaction(async tx => {
+      const result = await fn(tx);
+      if (failCommit) throw Error("interrupted before commit");
+      return result;
+    }));
     const invoke = (name: string, input: object) => tools[name].execute!(input, {
       messages: [], toolCallId: crypto.randomUUID(), context: {},
     });
     return {
       id: m.id,
+      list: () => invoke("list_follow_ups", {}),
+      move: (id: string, revision: number, dueAt: string, requestQuote = content) =>
+        invoke("reschedule_follow_up", { id, revision, dueAt, requestQuote }),
       schedule: (args: ReturnType<typeof reminder>) => invoke("schedule_follow_up", args),
       cancel: (id: string) => invoke("cancel_follow_up", { id, requestQuote: content }),
     };
@@ -129,6 +136,50 @@ async function sessionFixture() {
   }, item.id, item.revision);
   return { rows, turn, scan, wake, close: f.close };
 }
+
+test("a failed commit after a move leaves the original version deliverable", () => withSession(async ({ rows, turn, wake }) => {
+  const text = "明天提醒我寄还样品";
+  await (await turn(text)).schedule(reminder(text, "寄还样品"));
+  const [old] = await rows();
+  const edit = await turn("改成下午三点", true);
+  await edit.list();
+  await expect(async () => await edit.move(old.id, old.revision, day + "T15:00:00Z")).toThrow("interrupted before commit");
+  expect(await rows()).toEqual([old]);
+  expect(await wake(old)).toBe("notify");
+  expect(await wake(old)).toBe("stale");
+}));
+
+test("one reminder move wins across concurrent turns, stale jobs and identical retries cannot advance it",
+  () => withSession(async ({ rows, turn, wake }) => {
+    const text = "请提醒我交还门卡";
+    await (await turn(text)).schedule(reminder(text, "交还门卡"));
+    const [old] = await rows();
+    const a = await turn("改到十一点"), b = await turn("改到十二点");
+    const t1 = day + "T11:00:00Z", t2 = day + "T12:00:00Z";
+    expect(await a.move(old.id, 0, t1)).toEqual({ status: "clarify" });
+    await Promise.all([a.list(), b.list()]);
+    expect(await a.move(old.id, 0, t1, "其他内容")).toEqual({ status: "clarify" });
+    expect(await a.move(old.id, 0, expired)).toEqual({ status: "clarify" });
+    expect(await rows()).toEqual([old]);
+    const results = await Promise.all([a.move(old.id, 0, t1), b.move(old.id, 0, t2)]);
+    const [now] = await rows();
+    const target = now.dueAt.valueOf() === Date.parse(t1) ? t1 : t2;
+    expect(now).toMatchObject({ id: old.id, key: old.key, revision: 1,
+      dueAt: new Date(target), nextAt: new Date(target), objective: old.objective });
+    expect(results[target === t1 ? 0 : 1]).toMatchObject({ status: "rescheduled", id: old.id, revision: 1 });
+    expect(results[target === t1 ? 1 : 0]).toEqual({ status: "not_changed" });
+    await a.list();
+    expect(await a.move(old.id, 1, t1)).toEqual({ status: "clarify" });
+    expect(await b.move(old.id, 0, t2)).toEqual({ status: "not_changed" });
+    expect(await b.cancel(old.id)).toEqual({ status: "change_only" });
+    const retry = await turn("时间照旧");
+    await retry.list();
+    expect(await retry.move(old.id, 1, target)).toEqual({ status: "not_changed" });
+    expect(await wake({ ...old, nextAt: now.nextAt })).toBe("stale");
+    expect(await rows()).toEqual([now]);
+    expect(await wake(now)).toBe("notify");
+    expect(await wake(now)).toBe("stale");
+  }));
 
 for (const [label, text, invalid, valid] of [
   ["missing clause", "周五提醒我打印车票。", reminder("提醒我打印机票", "打印车票"), reminder("提醒我打印车票", "打印车票")],

@@ -96,6 +96,11 @@ export async function assembleRows(session: Session, rows: Message[], tools: Too
     "Messages and archived summaries belong to this conversation. A shared fact does not establish where it was said. " +
     "Respect source limits. Apply reply style only as defaults. Explicit instructions in this room take precedence. " +
     "Prefer a user's later explicit correction over earlier evidence, including an older summary or note.";
+  if (tools.schedule_follow_up && tools.reschedule_follow_up) {
+    boundary += " For a reminder time change, list_follow_ups then reschedule_follow_up with the new time. " +
+      "This also replaces the old time for recurring reminders. Never split a move into cancellation and creation. " +
+      "If unclear or unsuccessful, ask instead of attempting another write. Confirm only a rescheduled receipt.";
+  }
   if (tools.read_memory_page) {
     boundary += " Thematic pages summarize shared account facts. A page never grants access to original messages. " +
       "When asked to use a note, list and read it first. Distinguish verified page evidence from fallback facts. " +

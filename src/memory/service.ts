@@ -31,7 +31,7 @@ function forStorage({ text, entities, source: { id, sessionId, timestamp } }: Fa
 }
 
 export function createMemoryService({ adapter, prefix, redis, model, topics, organizer }: MemoryOptions) {
-  const deletion = organizer && eraser(organizer, prefix, redis, model);
+  const deletion = organizer && eraser(organizer, prefix, redis, model, adapter);
   const store = (scope: MemorySession) => adapter(memoryKey(prefix, scope));
   const queue = topicQueue(redis, prefix, partition => {
     const storage = adapter(partition);

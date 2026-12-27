@@ -181,9 +181,11 @@ export function discovery(db: Database, namespace: string, config: ProactiveConf
               historicalEvidence = source.user;
             } else if (!mentions(p.quote, p.matter)) {
               if (settings.mode !== "open" || p.operation !== "schedule" || p.followUpRef !== null || p.stance !== "commitment") continue;
-              historicalEvidence = history.find(({user:text}) => text.length <= 500 && !text.includes("\0") &&
-                Array.from(sentences.segment(text)).some(({ segment }) => !/[?？؟]/u.test(segment) && mentions(segment, p.matter)))?.user;
-              if (!historicalEvidence) continue;
+              const source = history.find(({user:text}) => text.length <= 500 && !text.includes("\0") &&
+                Array.from(sentences.segment(text)).some(({ segment }) => !/[?？؟]/u.test(segment) && mentions(segment, p.matter)));
+              if (!source) continue;
+              historicalEvidence = source.user;
+              priorId = source.id;
             }
             if (p.followUpRef !== null && (!row?.matter || identity(row.matter) !== key)) continue;
             if (p.operation === "schedule" && liveItems.some(r => r.id !== row?.id && overlaps(r, p.matter))) continue;
@@ -218,7 +220,7 @@ export function discovery(db: Database, namespace: string, config: ProactiveConf
         const dueAt = new Date(p.at ?? 0);
         const evidence = [p.quote, p.historicalEvidence].filter(Boolean).join("\n");
         const bound = p.priorId ? { ...p.matter, priorId: p.priorId, triggerId: p.messageId } : p.matter;
-        if (strict && p.operation === "schedule" && !await checkSources(tx, namespace, sessionId, bound, evidence)) continue;
+        if ((strict || p.priorId) && p.operation === "schedule" && !await checkSources(tx, namespace, sessionId, bound, evidence)) continue;
         const fields = { objective: p.objective, evidence, matter: { ...bound, intentId: p.messageId }, dueAt, nextAt: dueAt };
         if (p.id && p.revision !== undefined) {
           const target = and(live(namespace, p.sessionId), eq(followUps.source, "discovered"), eq(followUps.id, p.id));

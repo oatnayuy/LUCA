@@ -1,3 +1,5 @@
+import { authorized } from "../../orchestrator/authority";
+import type { LanguageModel } from "ai";
 import { tool } from "ai";
 import { z } from "zod";
 import { untrusted } from "../../context/untrusted";
@@ -10,7 +12,7 @@ import type { MemoryPages } from "./index";
 
 // Bound to one gateway turn. The model cannot supply a bank, user, query,
 // source material or replacement body when relaying a goal.
-export function memoryPageTurn(pages: ReturnType<MemoryPages>, input?: { text: string; previous?: string; signal: AbortSignal }) {
+export function memoryPageTurn(pages: ReturnType<MemoryPages>, input?: { text: string; previous?: string; gate?: LanguageModel; signal: AbortSignal }) {
   const controls = input && pages.controls?.(input.signal);
   let command: Command | undefined;
   let displayed = false;
@@ -86,11 +88,13 @@ export function memoryPageTurn(pages: ReturnType<MemoryPages>, input?: { text: s
         if (goal) return { status: "tool_budget_exceeded" };
         if (displayed) return { status: "not_authorized" };
         if (controls && input && referencesSelection(input.text)) return manage();
+        if (input && args.goal !== "remember" && !await authorized(input.gate, args.goal, input.text, {}, input.signal))
+          return { status: "not_authorized", guidance: "No note requested or authorization unclear. Do not claim a write." };
         goal = args.goal;
         return { status: "pending_after_turn", saved: false,
           guidance: "Staged only. Do not promise execution, acceptance or success. Results come separately in the inbox." };
       },
     }),
   };
-  return { tools, get command() { return command; }, get displayed() { return displayed; }, shown: controls?.shown, get goal() { return goal; } };
+  return { tools, get display() { return controls?.display; }, get command() { return command; }, get displayed() { return displayed; }, shown: controls?.shown, get goal() { return goal; } };
 }

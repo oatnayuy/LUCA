@@ -145,7 +145,7 @@ for (const cancel of [false, true]) {
         await f.chat(reminder);
         id = (await f.items())[0].id;
         if (cancel) {
-          f.stream.push(modelStream(call("cancel_follow_up", { id, requestQuote: text }), finish("tool-calls")), reply("OK"));
+          f.stream.push(modelStream(call("list_follow_ups", {}), finish("tool-calls")), modelStream(call("cancel_follow_up", { id, requestQuote: text }), finish("tool-calls")), reply("OK"));
           await f.chat(text);
         }
       });
@@ -172,7 +172,7 @@ test("cancelling a reminder does not prevent a new grant in a later turn", async
   try {
     await f.chat(reminder);
     const [old] = await f.items();
-    f.stream.push(modelStream(call("cancel_follow_up", { id: old.id, requestQuote: text }), finish("tool-calls")),
+    f.stream.push(modelStream(call("list_follow_ups", {}), finish("tool-calls")), modelStream(call("cancel_follow_up", { id: old.id, requestQuote: text }), finish("tool-calls")),
       reply("OK"), schedule(reminder), reply("OK"));
     await f.chat(text);
     await f.chat(reminder);

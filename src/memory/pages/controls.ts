@@ -5,6 +5,10 @@ import type { Database } from "../../db";
 import { directory, named, type Request } from "./catalog";
 import { available, type Command } from "./suggestions";
 
+function display(titles: string[], explain = true) {
+  return titles.map((title, i) => (i + 1) + ". " + title).join("\n") + (explain ? "。选中后主聊和侧聊共享。" : "");
+}
+
 type View = { version: string; expires: number; count: number; message: string };
 type Store = Pick<Redis, "get" | "eval">;
 
@@ -26,20 +30,11 @@ export function pageControls(db: Database, redis: Store, prefix: string, bank: s
         guidance: "Show numbered titles exactly in this order. Explain that chosen pages are shared in Main and Side. " +
           "Use 整理第一条 or 拒绝第一条 in the next turn. Suggestions are not pages or user statements." };
     },
+    get display() { return titles.length ? display(titles) : undefined; },
     async shown(message: string, reply: string) {
       if (!view || !titles.length) return;
       // Never authorize an ordinal for an omitted or reordered display.
-      let last = -1;
-      if (titles.length > 1) {
-        const labels = reply.split("\n").filter(line => titles.some(title => line.includes(title)));
-        if (labels.length !== titles.length || labels.some((line, i) =>
-          !line.includes(titles[i]) || !line.replace(/[*#\s]/g, "").startsWith(String(i + 1)))) return;
-      }
-      for (const title of titles) {
-        const index = reply.indexOf(title);
-        if (index <= last || index !== reply.lastIndexOf(title)) return;
-        last = index;
-      }
+      if (reply !== display(titles) && reply !== display(titles, false)) return;
       await redis.eval("return redis.call('set',KEYS[1],ARGV[1],'EX',600)", 1, viewKey, JSON.stringify({ ...view, message }));
     },
     async resolve(text: string, previous?: string): Promise<Command | undefined> {

@@ -47,7 +47,7 @@ export function createGenerator(options: {
   prefix: string;
   memory: MemoryProvider;
   memoryPages?: MemoryPages;
-  models: { primary: ModelV4; fallback: ModelV4 };
+  models: { primary: ModelV4; fallback: ModelV4; gate?: ModelV4 };
   summarize(metadata: Record<string, string>, parent: TraceParent): Summarize;
   threshold: number;
   keepRecentTokens: number;
@@ -163,7 +163,12 @@ export function createGenerator(options: {
         // The reply may already be committed if the process exited before the terminal SSE event.
         const [existing] = await tx.select({ status: messages.status }).from(messages)
           .where(and(assistants, isNull(messages.toolCalls))).limit(1);
-        if (existing) return existing.status;
+        const fence = memory.forget ? await barrier(tx, memoryKey(options.prefix, current)) : undefined;
+        if (epoch !== fence || (job.recovering && fence !== undefined && user.seq <= fence)) forgetting = true;
+        if (existing) {
+          if (forgetting) await maskReply(tx, current.id, job.id);
+          return existing.status;
+        }
         let rows: NewMessage[];
         if (sideEvidence) {
           rows = [{ sessionId: job.sessionId, role: "assistant",
@@ -181,8 +186,6 @@ export function createGenerator(options: {
         if (rows.length) {
           const insert = tx.insert(messages).values(rows);
           const care = options.proactive?.discovery?.mode === "care";
-          if (!forgetting && !job.recovering && memory.forget && await barrier(tx, memoryKey(options.prefix, current)) !== epoch)
-            forgetting = true;
           if (!forgetting && session && options.proactive && discoverable(options.proactive, session) && !job.recovering &&
               (!care || (session.scopeType === "main" && user.seq >
                 ((await preference(tx, options.prefix, session.id))?.through ?? user.seq))) &&
@@ -218,6 +221,7 @@ export function createGenerator(options: {
     let explicit = false;
     let registered = false;
     let forgetting = false;
+    let deletionReply: string | undefined;
     let epoch: bigint | undefined;
     const generationEpoch = (scope: Session) => memory.forget ? barrier(db, memoryKey(options.prefix, scope)) : undefined;
     let pageTurn: ReturnType<typeof memoryPageTurn> | undefined;
@@ -274,7 +278,7 @@ export function createGenerator(options: {
         const [prior] = pages.controls ? await db.select({ id: messages.id }).from(messages)
           .where(and(eq(messages.sessionId, session.id), eq(messages.role, "user")))
           .orderBy(desc(messages.seq)).limit(1).offset(1) : [];
-        pageTurn = memoryPageTurn(pages, { text: job.text, previous: prior?.id, signal: job.signal });
+        pageTurn = memoryPageTurn(pages, { gate: options.models.gate, text: job.text, previous: prior?.id, signal: job.signal });
       }
       const owner = session;
       const [preview] = memory.forget ? await db.select({ count: sql<number>`jsonb_array_length(${erasures.targets})` })
@@ -292,7 +296,10 @@ export function createGenerator(options: {
             forgetting = true;
             try {
               await write(tx => maskReply(tx, owner.id, job.id));
-              return await memory.forget!(owner, job.id, job.text, job.signal, job.assertOwner);
+              const result = await memory.forget!(owner, job.id, job.text, job.signal, job.assertOwner);
+              if (result && typeof result === "object" && "display" in result && typeof result.display === "string")
+                deletionReply = result.display;
+              return result;
             } catch {
               return { status: "unverified", guidance: "Outcome unknown. Do not claim deletion." };
             }
@@ -302,7 +309,7 @@ export function createGenerator(options: {
         ...controlTools(db, session, options.dispatch, memory, options.allowPing, guarded, parent, pageTurn ? undefined : () => { explicit = true; }),
         ...(session.scopeType === "main" &&
           sideHistoryTools(db, { userId, sessionId }, markSideEvidence, options.allowedSideRooms)),
-        ...(options.proactive && scheduleTools(db, options.prefix, options.proactive, session, job.id, job.text, guarded)),
+        ...(options.proactive && scheduleTools(db, options.prefix, options.proactive, session, job.id, job.text, guarded, options.models.gate)),
       };
       const assemblyStart = performance.now();
       // Resolve once per generation, outside the row lock. Keep the persisted snapshot
@@ -312,7 +319,7 @@ export function createGenerator(options: {
         const view = style === undefined ? current : { ...current, frozenMemorySnapshot: style };
         const context = await assemble(db, view, tools, options.dispatch.types);
         if (preview) context.instructions[0].content +=
-          " Your last reply previewed deletion of " + preview.count + " records. For explicit confirmation use forget_memory.";
+          " A pending deletion request concerns " + preview.count + " records. For explicit confirmation use forget_memory.";
         if (style) {
           const rule = " Treat reply style as defaults only. Explicit instructions in this room take precedence.";
           context.instructions[0].content += rule;
@@ -371,7 +378,10 @@ export function createGenerator(options: {
       if (memory.forget && await generationEpoch(owner) !== epoch) throw new Error("Memory changed");
       let persistedRows = 0;
       const rows = await orchestrate(routeStream(options.models.primary, options.models.fallback, metadata, { parentSpanContext: parent }),
-        { ...context, canTarget: turn.canTarget, sideEvidence: () => sideEvidence }, session.id, job.signal, async (text) => {
+        { ...context, serverReply: () => deletionReply ?? pageTurn?.display,
+          beforeStep: async () => {
+            if (memory.forget && await generationEpoch(owner) !== epoch) throw new Error("Outdated prompt");
+          }, canTarget: turn.canTarget, sideEvidence: () => sideEvidence }, session.id, job.signal, async (text) => {
           if (!forgetting && memory.forget && await generationEpoch(owner) !== epoch) throw new Error("Memory changed");
           const allowed = await untilAborted(Promise.resolve(options.guardrails.output(text, emitted, userId)), job.signal);
           if (!allowed) {
@@ -379,10 +389,13 @@ export function createGenerator(options: {
             throw new Error("Output blocked");
           }
           job.signal.throwIfAborted();
+          if (!forgetting && memory.forget && await generationEpoch(owner) !== epoch) throw new Error("Outdated delta");
           await job.delta(text);
           emitted += text;
         }, async (stepRows) => {
           await write(async (tx) => {
+            if (!forgetting && memory.forget && await barrier(tx, memoryKey(options.prefix, owner)) !== epoch)
+              throw new Error("Outdated tool receipt");
             await tx.insert(messages).values(stepRows);
             if (forgetting) await maskReply(tx, owner.id, job.id);
           });

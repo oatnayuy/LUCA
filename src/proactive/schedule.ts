@@ -1,3 +1,5 @@
+import { authorized } from "../orchestrator/authority";
+import type { LanguageModel } from "ai";
 import { createHash } from "node:crypto";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { tool, type ToolSet } from "ai";
@@ -47,12 +49,21 @@ export function live(namespace: string, sessionId: string) {
 export const advance = () => ({ revision: sql`${followUps.revision} + 1`, updatedAt: new Date() });
 
 export function scheduleTools(db: Database, namespace: string, config: ProactiveConfig, session: Session,
-  messageId: string, text: string, write: <T>(run: (tx: DbTransaction) => Promise<T>) => Promise<T>): ToolSet {
+  messageId: string, text: string, write: <T>(run: (tx: DbTransaction) => Promise<T>) => Promise<T>, gate?: LanguageModel): ToolSet {
   if (!enabled(config, session)) return {};
   const available = live(namespace, session.id);
   // Bind a change to the version actually shown in this turn. A repeated list
   // must not silently rebase a stale request onto a concurrent edit.
   const listed = new Map<string, number>();
+  let choices: Pick<FollowUp, "id" | "source" | "revision" | "dueAt" | "objective">[] = [];
+  const approve = (action: "schedule" | "reschedule" | "cancel", input: { id?: string; revision?: number; dueAt?: string; requestQuote: string }, signal?: AbortSignal) => {
+    if (input.id && !choices.some(r => r.id === input.id && r.revision === input.revision)) return false;
+    const { id, revision, ...details } = input;
+    return authorized(gate, action, text, {
+      input: details, now: new Date(), zone: config.timeZone,
+      choices: id && choices.map(row => ({ selected: row.id === id, source: row.source, objective: row.objective, dueAt: row.dueAt })),
+    }, signal);
+  };
   const moving = new Set<string>();
   return {
     schedule_follow_up: tool({
@@ -66,7 +77,8 @@ export function scheduleTools(db: Database, namespace: string, config: Proactive
       async execute(input, { abortSignal }) {
         if (moving.size) return { status: "change_only" };
         const dueAt = new Date(input.dueAt);
-        if (!text.includes(input.requestQuote) || dueAt.getTime() <= Date.now()) return { status: "clarify" };
+        if (!text.includes(input.requestQuote) || dueAt.getTime() <= Date.now() ||
+            !await approve("schedule", input, abortSignal)) return { status: "clarify" };
         return write(async tx => {
           abortSignal?.throwIfAborted();
           const fingerprint = createHash("sha256").update(JSON.stringify([
@@ -88,7 +100,8 @@ export function scheduleTools(db: Database, namespace: string, config: Proactive
         const rows = await db.select({ id: followUps.id, source: followUps.source, objective: followUps.objective,
           dueAt: followUps.dueAt, revision: followUps.revision })
           .from(followUps).where(available).orderBy(asc(followUps.nextAt)).limit(20);
-        for (const row of rows) if (row.source === "user" && !listed.has(row.id)) listed.set(row.id, row.revision);
+        choices = rows;
+        for (const row of rows) if (!listed.has(row.id)) listed.set(row.id, row.revision);
         return untrusted(JSON.stringify(rows));
       },
     }),
@@ -101,7 +114,8 @@ export function scheduleTools(db: Database, namespace: string, config: Proactive
       async execute({ id, revision, dueAt, requestQuote }, { abortSignal }) {
         moving.add(id);
         const at = new Date(dueAt);
-        if (!text.includes(requestQuote) || listed.get(id) !== revision || !(+at > Date.now())) return { status: "clarify" };
+        if (!text.includes(requestQuote) || listed.get(id) !== revision || !(+at > Date.now()) ||
+            !await approve("reschedule", { id, revision, dueAt, requestQuote }, abortSignal)) return { status: "clarify" };
         return write(async tx => {
           abortSignal?.throwIfAborted();
           const [row] = await tx.update(followUps).set({ ...advance(), dueAt: at, nextAt: at })
@@ -115,18 +129,21 @@ export function scheduleTools(db: Database, namespace: string, config: Proactive
       },
     }),
     cancel_follow_up: tool({
-      description: "Stop one uniquely identified follow-up on explicit request. Never for a time change, even if the old time is revoked. List first. A request to stop check-ins only concerns discovered items. Never cancel a user reminder unless explicitly revoked.",
+      description: "Stop one uniquely identified follow-up on explicit request. Never for a time change, even if the old time is revoked. List first. On not_changed or clarify do not retry: ask the user to confirm the latest reminder. A request to stop check-ins only concerns discovered items. Never cancel a user reminder unless explicitly revoked.",
       inputSchema: z.strictObject({ id: z.uuid(), requestQuote: z.string().trim().min(2).max(500) }),
       async execute({ id, requestQuote }, { abortSignal }) {
         if (moving.has(id)) return { status: "change_only" };
-        if (!text.includes(requestQuote)) return { status: "clarify" };
+        const revision = listed.get(id);
+        if (revision === undefined || !text.includes(requestQuote) ||
+            !await approve("cancel", { id, revision, requestQuote }, abortSignal)) return { status: "clarify" };
         return write(async tx => {
           abortSignal?.throwIfAborted();
           const [item] = await tx.select().from(followUps).where(and(available, eq(followUps.id, id)));
+          if (!item) return { status: "not_found" };
           const [row] = await tx.update(followUps).set({ ...advance(), state: "closed",
             ...(item?.key.startsWith("care:") && { objective: "", matter: null, evidence: null }) })
-            .where(and(available, eq(followUps.id, id))).returning({ id: followUps.id });
-          return { status: row ? "cancelled" : "not_found" };
+            .where(and(available, eq(followUps.id, id), eq(followUps.revision, revision))).returning({ id: followUps.id });
+          return { status: row ? "cancelled" : "not_changed" };
         });
       },
     }),

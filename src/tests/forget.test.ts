@@ -71,11 +71,11 @@ async function fixture(...plans: object[]) {
   } });
   const planner = script(...plans);
   const service = eraser({ db: f.db, baseURL: server.url.toString() }, prefix, f.redis, planner);
-  async function send(text = command, userId = f.userId) {
+  async function send(text = command, userId = f.userId, display?: string) {
     const [source] = await f.db.insert(messages).values({ sessionId: main.id, role: "user", status: "done", content: text }).returning();
     const result = await service.forget({ ...main, userId }, source.id, text, AbortSignal.timeout(5000), async () => {});
     if (result.status === "confirm_scope")
-      await f.db.insert(messages).values({ sessionId: main.id, role: "assistant", status: "done", content: "请确认范围。" });
+      await f.db.insert(messages).values({ sessionId: main.id, role: "assistant", status: "done", content: display ?? ("display" in result ? String(result.display) : "") });
     return result;
   }
   return { ...f, planner, mode, recover: service.recover, rowsInSide: () => f.rows(side.id), main, side, bank, origin, rows, deletes, send, async close() {
@@ -159,6 +159,15 @@ test("unrelated requests and uncertain provenance never authorize removal", asyn
     expect((await f.send(lesson)).status).toBe("documents_deleted");
     expect(f.rows.map(r => r.text)).toEqual(["七号楼"]);
     expect(await pageWritesHeld(f.db, f.bank)).toBe(false);
+  } finally { await f.close(); }
+});
+
+test("unrelated assistant output cannot acknowledge a preview", async () => {
+  const f = await fixture(action("topic"), action("confirm", confirm));
+  try {
+    await f.send(command, f.userId, "明天适合郊游。");
+    expect((await f.send(confirm)).status).toBe("clarify");
+    expect(f.deletes).toHaveLength(0);
   } finally { await f.close(); }
 });
 

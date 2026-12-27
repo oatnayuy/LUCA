@@ -139,6 +139,10 @@ export async function quarantine(tx: DbTransaction, user: string, ids: string[],
     objective = '', evidence = null, matter = null
     where source = 'discovered' and session_id in (select id from sessions where user_id = ${user})
     and (matter->>'intentId' in ${ids} or matter->>'priorId' in ${ids} or matter->>'triggerId' in ${ids}
-      or matter->'care'->>'moveId' in ${ids})`);
+      or matter->'care'->>'moveId' in ${ids}
+      or (matter->>'priorId' is null and exists (
+        select 1 from messages m where m.session_id = follow_ups.session_id and m.id in ${ids}
+          and m.role = 'user' and length(split_part(evidence, E'\\n', 2)) > 0
+          and strpos(m.content, split_part(evidence, E'\\n', 2)) > 0)))`);
   return last.seq;
 }

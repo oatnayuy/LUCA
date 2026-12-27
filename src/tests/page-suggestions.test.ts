@@ -25,7 +25,6 @@ for (const decision of ["整理第一条", "拒绝第一条"]) {
     const primary = new MockLanguageModelV4({ doStream: [
       reply("祝排练顺利！"),
       modelStream(call("page_suggestions", { action: "list" }), finish("tool-calls")),
-      reply("1. 乐团排练。选中后主聊和侧聊共享。"),
       modelStream(call("page_suggestions", { action: "manage" }), finish("tool-calls")),
       reply("结果请看收件箱。"),
     ] });
@@ -100,6 +99,8 @@ test("suggestion references accumulate, bind the last display, expire and cannot
     }
     const a = controls("a");
     expect((await a.show()).suggestions).toHaveLength(1);
+    await a.shown("bad", "1. 山地骑行\n2. 乐团排练");
+    expect(await a.resolve("整理第一条", "bad")).toBeUndefined();
     await a.shown("m", "1. 乐团排练。选中后主聊和侧聊共享。");
     expect(await controls("b").resolve("整理第一条", "m")).toBeUndefined();
     expect(await a.resolve("整理第一条", "other")).toBeUndefined();

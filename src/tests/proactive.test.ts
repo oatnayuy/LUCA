@@ -306,7 +306,7 @@ test("cancelled follow-up cannot be revived by late Worker completion", async ()
     const [task] = await f.db.update(asyncTasks).set({ status: "running" }).where(eq(asyncTasks.followUpId, item.id)).returning();
     const text = "cancel that follow-up";
     const cancel = new MockLanguageModelV4({ doStream: [
-      action("cancel_follow_up", { id: item.id, requestQuote: text }), reply("cancelled"),
+      action("list_follow_ups", {}), action("cancel_follow_up", { id: item.id, requestQuote: text }), reply("cancelled"),
     ] });
     const tools = scheduleTools(f.db, f.runtime.prefix, f.runtime.config, f.session, crypto.randomUUID(), text, run => f.db.transaction(run));
     await orchestrate(cancel, { tools, messages: [{ role: "user", content: text }], instructions: [] },

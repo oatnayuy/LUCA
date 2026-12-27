@@ -55,11 +55,16 @@ test("current requires the named issue in this turn, open can refer to earlier e
   for (const mode of ["current","open"]) {
     const f=await fixture({mode,tools:[],maxSteps:1});
     try {
-      await f.insert(pendingPermit,f.session,true);
+      const priorId=await f.insert(pendingPermit,f.session,true);
       await f.insert(trigger.quote);
       const model=new MockLanguageModelV4({doGenerate:[result({changes:[trigger]})]});
       const r=await runDiscovery({...f.options,model},f.session.id);
       expect(r?.proposals.length).toBe(mode==="open"?1:0);
+      if (mode === "open") {
+        expect(r?.proposals[0]).toMatchObject({ priorId });
+        const [stored] = await f.db.select().from(followUps).where(eq(followUps.sessionId, f.session.id));
+        expect(stored.matter?.priorId).toBe(priorId);
+      }
     } finally { await f.close(); }
   }
 });

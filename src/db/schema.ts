@@ -177,6 +177,8 @@ export const memoryMasks = pgTable("memory_masks", {
 export const memoryVisible = sql`not exists (select 1 from memory_masks where message_id = ${messages.id})`;
 
 export type ErasureTarget = { document: string; unit: string; message: string; digest: string; style?: string[];
+  previewHash?: string;
+  withheldTitles?: string[];
   // Persist offsets and a fingerprint only. The original chat is never rewritten.
   refresh?: { page: string; model: string; operation: string }[];
   edit?: { start: number; end: number; hash: string; session: string; at: string; unit?: string };

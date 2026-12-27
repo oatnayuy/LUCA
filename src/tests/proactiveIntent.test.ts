@@ -137,6 +137,20 @@ async function sessionFixture() {
   return { rows, turn, scan, wake, close: f.close };
 }
 
+test("refuse partial authorizations and stale list cancellation", () => withSession(async ({ turn, rows }) => {
+  for (const text of ["不要提醒我买菜", "请翻译「提醒我买菜」", "不要提醒我买菜。"]) {
+    expect(await (await turn(text)).schedule(reminder("提醒我买菜", "买菜"))).toEqual({ status: "clarify" });
+  }
+  const ask = "明天提醒我买菜";
+  await (await turn(ask)).schedule(reminder(ask, "买菜"));
+  const [item] = await rows();
+  const old = await turn("取消买菜提醒"), edit = await turn("改到十一点");
+  await old.list(); await edit.list();
+  await edit.move(item.id, 0, day + "T11:00:00Z");
+  expect(await old.cancel(item.id)).toEqual({ status: "not_changed" });
+  expect(await rows()).toMatchObject([{ state: "ready", revision: 1 }]);
+}));
+
 test("a failed commit after a move leaves the original version deliverable", () => withSession(async ({ rows, turn, wake }) => {
   const text = "明天提醒我寄还样品";
   await (await turn(text)).schedule(reminder(text, "寄还样品"));
@@ -230,6 +244,7 @@ for (const [label, old, current, nextDue, concurrent] of [
     const next = reminder(replacement, current, nextDue);
     if (concurrent) expect(await t.schedule(next)).toMatchObject({ status: "scheduled" });
     const revoke = await turn("取消" + old + "的提醒");
+    await revoke.list();
     expect(await revoke.cancel(item.id)).toMatchObject({ status: "cancelled" });
     expect(await revoke.cancel(item.id)).toMatchObject({ status: "not_found" });
     const later = concurrent ? t : await turn(replacement);

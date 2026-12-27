@@ -54,6 +54,14 @@ export async function decide(options: Inference, session: Session, item: FollowU
   const rules = config[item.source];
   if (isCare(item)) return decideCare(options, session, item, now);
   if (item.direct) return { kind: "notify", text: item.objective };
+  // Old open checks copied a history line without its identity. Never
+  // replay an unbound copy after an erasure.
+  if (item.source === "discovered" && !item.matter?.priorId && item.evidence?.includes("\n")) {
+    const [origin] = await db.select({ content: messages.content }).from(messages).where(and(
+      memoryVisible, eq(messages.sessionId, session.id), eq(messages.role, "user"),
+      eq(messages.id, item.matter?.intentId ?? item.id)));
+    if (!origin || !originalUserText(origin.content ?? "").includes(item.evidence)) return { kind: "complete" };
+  }
   const bound = item.source === "discovered" && (config.discovery?.mode === "existing" || !!item.matter?.priorId);
   const sources = bound && item.matter
     ? await checkSources(db, item.namespace, session.id, item.matter, item.evidence, true) : undefined;

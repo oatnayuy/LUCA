@@ -17,7 +17,7 @@ const tree = z.object({ roots: z.array(z.object({
   trigger: z.record(z.string(), z.unknown()).nullish(), description: z.string().nullish(),
 })) });
 
-export function maintenance(request: Request, directory: () => Promise<(Topic & { pageId: string; stale?: boolean | null })[]>,
+export function maintenance(request: Request, directory: () => Promise<(Topic & { stale?: boolean | null })[]>,
   savePage: (topic: Topic) => Promise<void>, timeout: number, compactChars = 0,
   encode?: (source: Omit<Source, "text">, text: string) => Promise<{ content: string; timestamp: string }>,
   checkOperations = false, upgradeQuery?: (description: string) => string | undefined): Maintenance {

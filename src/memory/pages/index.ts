@@ -48,15 +48,13 @@ export function createMemoryPages({ dreaming = "off", db, prefix, baseURL, apiKe
   return (session: MemorySession) => {
     const bank = memoryKey(prefix, session);
     const connect = (signal: AbortSignal) => connection(baseURL, apiKey, bank, signal);
-    function change<T>(run: (request: Request, signal: AbortSignal) => Promise<T>, abort?: AbortSignal) {
-      const signal = deadline(10_000, abort);
-      return locked(redis, memoryWriteLock(prefix, bank), connect(signal), signal, request => run(request, signal));
-    }
 
     return {
       controls: db ? (signal: AbortSignal) => pageControls(db, redis, prefix, bank, session.id, connect(signal), dreaming) : undefined,
-      async initialize(signal?: AbortSignal) {
-        await change(async request => initialize(request, await directory(request)), signal);
+      async initialize(abort?: AbortSignal) {
+        const signal = deadline(10_000, abort);
+        await locked(redis, memoryWriteLock(prefix, bank), connect(signal), signal,
+          async request => initialize(request, await directory(request)));
       },
       async list(signal?: AbortSignal) {
         const request = connect(deadline(2500, signal));

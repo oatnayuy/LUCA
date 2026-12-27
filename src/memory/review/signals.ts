@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { NewMessage } from "../../db/schema";
 import type { Decision, Turn } from "../topics";
-import { digest } from "../pages/ownership";
+import { digest } from "../evidence";
 import { connection } from "../pages/catalog";
 import type { Fact } from "../pages/admission";
 
@@ -97,38 +97,15 @@ export const period = z.enum(["any","weekday","weekend","morning","evening"]);
 export const context = z.strictObject({domain, company, period:period.optional()});
 export type Context = z.infer<typeof context>;
 const kind = z.enum(["explicit","inferred","sensitive"]);
-export const learning = context.extend({
-  period, kind, basis:z.string(),
-  turn: z.int().positive(), span: z.string(), code, subject: z.enum(["self","other","hypothetical"]),
-  duration: z.enum(["lasting","once"]), mode: z.enum(["prefer","replace","deny","helpful","wrong"])
-});
-export const proposal = learning.extend({commitment:z.string(),binding:z.string(),code:code.exclude(["reconcile","workflow"])});
-type Proposal = z.infer<typeof proposal>;
+// Only queued plans from the old extractor carry these optional learning hints.
+export type LegacyLearning = Context & {
+  turn: number; span: string; code: Code; subject: "self" | "other" | "hypothetical";
+  duration: "lasting" | "once"; mode: "prefer" | "replace" | "deny" | "helpful" | "wrong";
+  kind?: z.infer<typeof kind>; basis?: string;
+};
 export const restrictedSpeech = /[“”「」"<>‘’]|(?:如果|假如|这次|本次|仅限|暂时|据说|翻译|转述|他说|她说|代为|禁止保存|不存|别记|不用存)/;
 export const negative = /不再|并非|从不|别再|不喜欢|讨厌|不要|不想/;
 
-// No positive sentence patterns. Fast admission needs self-attribution,
-// a durable marker, and a retained source that covers the complete claim.
-export function screen(t:Turn,c:Proposal,basis?:string) {
-  if (!t.scopeType || t.truncated || t.noPage || (t.goal && t.goal!=="remember")) return "restricted";
-  if (c.subject!=="self" || c.kind==="sensitive" || restrictedSpeech.test(t.user)) return "unsafe";
-  if (c.span.trim().length<2 || !t.user.includes(c.span)) return "unbound";
-  const slot=rules[c.code][0];
-  if(c.mode==="wrong" || c.mode==="helpful") return t.previous && slot.startsWith("experience") ? "review" : "unbound";
-  if (!basis || basis!==c.basis || slot.startsWith("experience")) return "unbound";
-  if (t.scopeType==="side" && (c.mode!=="prefer" || slot.startsWith("persona.") || c.domain==="communication")) return "scope";
-  if(c.mode!=="deny" && negative.test(c.span)) return "polarity";
-  if(c.kind==="inferred") return c.mode==="prefer" ? "review" : "scope";
-  if(c.duration!=="lasting") return "temporary";
-  if(t.scopeType!=="main" || slot==="persona.address" || c.mode==="deny") return "review";
-  const canonical=(v:string)=>v.normalize("NFKC").replace(/[\s\p{P}]/gu,"");
-  const whole=canonical(t.user);
-  if(!whole || canonical(basis)!==whole || !c.span.includes(c.commitment) || c.commitment.trim().length<2 ||
-    (!t.user.startsWith("我") && !c.span.includes("我")) || canonical(c.span)!==whole || /[?？]|[。！!；;].+/.test(t.user.trim()) || negative.test(t.user)) return "review";
-  if ((c.company!=="any" || c.period!=="any") && (!c.binding.trim() || !c.span.includes(c.binding)))return "review";
-  if(slot==="profile.priority" && c.company==="any") return "review";
-  return "direct";
-}
 const reminder = z.strictObject({type:z.literal("reminder"), outcome:z.enum(["scheduled","not_changed","moved","checked"]),
   id:z.uuid(), revision:z.int().nonnegative(), due:z.string().optional()});
 function chain(rows: NewMessage[], tools: NewMessage[]) {
@@ -196,10 +173,10 @@ export function signals(turns: Turn[], decision: Decision) {
     const declared = !t.scopeType && !decision.learning ? personal(t.user) : undefined;
     const retained = decision.facts?.some(f => f.source.id === t.id && f.source.sessionId === t.sessionId);
     const main = t.scopeType === "main";
-    // A Side reply preference cannot bypass the communication gate via a facts classification.
-    const safe = declared && (main || !rules[declared][0].startsWith("persona."));
-    let item: Event | undefined = safe && retained ? {type:"declaration",outcome:declared!,
-      ...(t.scopeType && {origin:t.scopeType, kind:main?"explicit":"inferred"})} : t.scopeType && t.observation?.type==="feedback" ? undefined : t.observation;
+    // A legacy turn without a scope cannot establish a Main reply preference.
+    let item: Event | undefined = declared && retained && !rules[declared][0].startsWith("persona.")
+      ? { type: "declaration", outcome: declared }
+      : t.scopeType && t.observation?.type === "feedback" ? undefined : t.observation;
     const picks = decision.learning?.filter(c=>c.turn===i+1) ?? [];
     const pick = picks.length===1 ? picks[0] : undefined;
     // An extracted fragment is a pointer, not permission to strip a qualifier.
@@ -272,8 +249,7 @@ export function dimension(outcome:Code, scope?:Context) {
   return digest([rules[outcome][0],scope?.domain,scope?.company,scope?.period??"any"]);
 }
 
-export function projection(row: ReturnType<typeof signals>[number]) {
-  const item=event.parse(JSON.parse(row.content));
-  if (item.type==="declaration") return {key:dimension(item.outcome,item.scope), direct:item.kind==="explicit", mode:item.mode,outcome:item.outcome};
-  if (item.type==="reminder") return {key:dimension(item.outcome==="scheduled"?"delivery":"reconcile"),direct:false};
+export function isExplicitDeclaration(row: ReturnType<typeof signals>[number]) {
+  const item = event.parse(JSON.parse(row.content));
+  return item.type === "declaration" && item.kind === "explicit";
 }

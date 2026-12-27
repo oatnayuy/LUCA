@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { publicMemory } from "../evidence";
+import { digest, publicMemory } from "../evidence";
 import { ref, type Page, type Request } from "./catalog";
 
 const link = z.object({ id: z.uuid(), type: z.literal("world"), text: z.string().min(1) });
@@ -44,7 +44,7 @@ export const reviewKey = (prefix: string, bank: string, id: string) =>
 // Bind a successful semantic review to one native generation and its complete,
 // revalidated evidence. Neither citation IDs nor literal wording prove accuracy.
 export function fingerprint(bank: string, page: Page, note: NonNullable<Awaited<ReturnType<typeof coverage>>>) {
-  return hash([bank, ref(page), page.modelId, note.seen, note.refreshed, note.text, note.facts]);
+  return digest([bank, ref(page), page.modelId, note.seen, note.refreshed, note.text, note.facts]);
 }
 
 export async function validate(request: Request, hits: Awaited<ReturnType<typeof lookup>>, ids: string[]) {
@@ -82,12 +82,9 @@ export async function coverage(request: Request, bank: string, page: Page, requi
 }
 
 type Fact = z.infer<typeof current>;
-function hash(data: unknown) {
-  return new Bun.CryptoHasher("sha256").update(JSON.stringify(data)).digest("hex");
-}
 
 export function identities(rows: Fact[]) {
-  return hash(rows.map(row => row.id).sort());
+  return digest(rows.map(row => row.id).sort());
 }
 
 // HS 1.3.2 lacks a deletion-safe sequence. A late write and an unrelated
@@ -106,10 +103,10 @@ export async function frontier(request: Request, incoming: Fact[] = []) {
     if (total !== data.total) return;
     for (const r of data.items) rows.push(head.parse({ ...r, type: r.fact_type }));
   } while (rows.length < total);
-  const index = new Map(rows.map(r => [r.id, hash(source.parse(r))]));
+  const index = new Map(rows.map(r => [r.id, digest(source.parse(r))]));
   if (rows.length !== total || index.size !== total) return;
-  const matches = (facts: Fact[]) => facts.every(f => index.get(f.id) === hash(source.parse(f)));
-  const stamp = (group: typeof rows) => group.length.toString().padStart(4, "0") + ":" + hash(group);
+  const matches = (facts: Fact[]) => facts.every(f => index.get(f.id) === digest(source.parse(f)));
+  const stamp = (group: typeof rows) => group.length.toString().padStart(4, "0") + ":" + digest(group);
   const previous = rows.filter(r => !incoming.some(f => f.id === r.id));
   const fresh = rows.filter(r => incoming.some(f => f.id === r.id));
   return { total, rows, now: stamp(rows), latest: rows[0], matches,
@@ -119,7 +116,7 @@ export async function frontier(request: Request, incoming: Fact[] = []) {
 }
 
 export function cursor(bank: string, page: Page, snapshot: string) {
-  return hash([bank, ref(page), page.modelId]) + ":" + snapshot;
+  return digest([bank, ref(page), page.modelId]) + ":" + snapshot;
 }
 
 export async function evidence(request: Request, bank: string, page: Page,

@@ -25,7 +25,6 @@ const main: MemorySession = { id: "main", userId, scopeType: "main" };
 const roomA: MemorySession = { id: "gallery", userId, scopeType: "side" };
 const roomB: MemorySession = { ...roomA, id: "reading" };
 const stranger = { ...roomA, userId: run + "-b" };
-const scopes = [main, roomA, roomB, stranger];
 const history = [
   "我的私人代号是蓝鲸七号。以后请用简洁的分点列表回答我。",
   "青禾读书会场地预算暂定每场 650 元，只能选靠地铁的场地。",
@@ -161,11 +160,13 @@ try {
   process.exitCode = 1;
 } finally {
   await memory.drain();
+  // Main and Side share a bank. Capture usage once before deleting each written bank.
+  const written = new Set([main, roomA, roomB, stranger].map(bankURL));
+  const cold = bankURL({ ...main, userId: run + "-cold" });
   const cleanup = await Promise.allSettled([
-    ...[...scopes, { ...main, userId: run + "-cold" }].map(async scope => {
-      // The cold-start control has no writes, and may not have a bank at all.
-      if (scopes.includes(scope)) await saveBankUsage(bankURL(scope), headers);
-      const response = await fetch(bankURL(scope), { method: "DELETE", headers, signal: AbortSignal.timeout(10_000) });
+    ...[...written, cold].map(async url => {
+      if (written.has(url)) await saveBankUsage(url, headers);
+      const response = await fetch(url, { method: "DELETE", headers, signal: AbortSignal.timeout(10_000) });
       if (!response.ok && response.status !== 404) throw new Error("Bank cleanup failed");
     }),
     cleanTopicQueue(redis, run),

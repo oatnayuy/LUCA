@@ -153,8 +153,9 @@ export async function orchestrate(
         delegated && "A worker accepted the delegated work. Acknowledge it briefly. Do not perform the assigned checks again or claim that unassigned checks were delegated.",
       ].filter(Boolean).join("\n");
       const instructions = body ? [...context.instructions, { role: "system" as const, content: body }] : context.instructions;
-      if (results.some(r => r.toolName === "forget_memory")) return { instructions, activeTools: [], toolChoice: "none" };
-      if (budget.finish(stepNumber)) return { instructions, activeTools: [], toolChoice: "none" };
+      if (results.some(r => r.toolName === "forget_memory") || budget.finish(stepNumber)) {
+        return { instructions, activeTools: [], toolChoice: "none" };
+      }
       if (!readingSide && changed && results.at(-1) === move && context.tools.list_follow_ups) {
         return { instructions, activeTools: ["list_follow_ups"], toolChoice: {type:"tool" as const, toolName:"list_follow_ups"} };
       }

@@ -28,3 +28,5 @@ export function recallForModel<T>(value: T) {
 export function isNoEvidence(value: unknown) {
   return !!value && typeof value === "object" && "status" in value && value.status === noEvidence.status;
 }
+
+export const digest = (value: unknown) => new Bun.CryptoHasher("sha256").update(JSON.stringify(value)).digest("hex");

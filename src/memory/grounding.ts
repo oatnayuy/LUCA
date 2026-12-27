@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { digest } from "./pages/ownership";
+import { digest } from "./evidence";
 import { day, type Fact } from "./pages/admission";
 import { company, domain, period, dimension, rules } from "./review/signals";
 

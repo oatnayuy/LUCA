@@ -190,7 +190,7 @@ export async function legacyTopicContext(store: MemoryStore, query: string, hist
       for (const id of row.topicIds) selected.add(id);
     }
   }
-  const detail = rankedLines(query, rows.filter(r => !r.topicIds.length || r.topicIds.some(id => selected.has(id))));
+  const detail = rankedLines(query, rows.filter(r => r.topicIds.some(id => selected.has(id))));
   const text = notes.map(n => pack([n.title + "\n" + n.body], 420)).join("\n");
   const latest = pack(recent.map(r => r.line), Math.min(1000, 2000 - text.length - 402));
   const room = 2000 - latest.length - text.length - Number(!!latest) - Number(!!text);

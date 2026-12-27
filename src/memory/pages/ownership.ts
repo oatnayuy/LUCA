@@ -1,3 +1,4 @@
+import { digest } from "../evidence";
 import { blocked, deniedDocuments } from "../barrier";
 import { owned, type Account, type Fact } from "./admission";
 import { z } from "zod";
@@ -7,7 +8,7 @@ import { body, ref, type Page, type Request } from "./catalog";
 
 type Store = Pick<Redis, "get" | "eval">;
 export const managedKey = (root: string, id: string) => root + ":managed:" + id;
-export const digest = (value: unknown) => new Bun.CryptoHasher("sha256").update(JSON.stringify(value)).digest("hex");
+export { digest };
 
 async function version(request: Request, page: Page, expected?: string) {
   const text = await body(request, page);

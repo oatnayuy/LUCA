@@ -7,7 +7,7 @@ import { publicMemory } from "../evidence";
 import { memoryKey } from "../scope";
 import type { Decision, Turn } from "../topics";
 import type { sources } from "./evidence";
-import { digest } from "./ownership";
+import { digest } from "../evidence";
 
 export type Fact = Awaited<ReturnType<typeof sources>>[number];
 export type Store = Pick<Redis, "get" | "eval">;

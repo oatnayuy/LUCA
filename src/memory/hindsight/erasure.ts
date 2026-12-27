@@ -1,8 +1,9 @@
+import { digest } from "../evidence";
 import { z } from "zod";
 import type { ErasureTarget } from "../../db/schema";
 import type { Request } from "../pages/catalog";
 
-export const digest = (data: unknown) => new Bun.CryptoHasher("sha256").update(JSON.stringify(data)).digest("hex");
+export { digest };
 
 const unit = z.object({
   id: z.uuid(), document_id: z.string().nullable(), text: z.string(), fact_type: z.string(),

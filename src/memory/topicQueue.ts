@@ -1,6 +1,6 @@
 import { parseFacet,address } from "./grounding";
-import { digest } from "./pages/ownership";
-import { projection, affectedScopes, revoked, signals, saveSignals, signalHash } from "./review/signals";
+import { digest } from "./evidence";
+import { isExplicitDeclaration, affectedScopes, revoked, signals, saveSignals, signalHash } from "./review/signals";
 import { admissions } from "./pages/admission";
 import type Redis from "ioredis";
 import { pageJobs, type Organizer } from "./pages/organizer";
@@ -244,17 +244,18 @@ export function topicQueue(redis: Pick<Redis, "eval">, prefix: string, processor
         if (stale && (await stale(partition, incoming.slice(0, batch.count))).size) throw new Error("Expired memory plan");
         await onRetention?.(incoming.slice(0, batch.count), batch.decision);
         await api.save(batch.decision);
-        const eligible = incoming.slice(0, batch.count).filter(t => !batch.decision.restricted?.includes(t.id));
+        const batchTurns = incoming.slice(0, batch.count);
+        const eligible = batchTurns.filter(t => !batch.decision.restricted?.includes(t.id));
         if (eligible.length) await record?.(partition, eligible, batch.decision);
         // Publish the allowlisted projection only when this writer still owns the committed batch.
-        const main = incoming.slice(0, batch.count).every(t => t.scopeType === "main");
+        const main = batchTurns.every(t => t.scopeType === "main");
         const style = main ? mergeReplyStyle(data[3], batch.decision.styleChanges) : undefined;
         const touched = api.reconcile ? batch.decision.groups.map(g => g.id) : [];
         const review = organizer?.config.review;
         // No parallel bank for current facts. Only opt-in technical receipts or legacy retries.
-        const proposed=review && (review.actionProposals || batch.decision.learning?.length)
-          ? signals(incoming.slice(0,batch.count),batch.decision) : [];
-        const receipts=proposed.filter(r=>!projection(r)?.direct && review?.actionProposals);
+        const proposed = review && (review.actionProposals || batch.decision.learning?.length)
+          ? signals(batchTurns, batch.decision) : [];
+        const receipts = review?.actionProposals ? proposed.filter(r => !isExplicitDeclaration(r)) : [];
         if (receipts.length && organizer) await saveSignals(organizer.config, partition, receipts);
         // Version fences contain no learned value. Missing, withdrawn or late rows cannot restore an old value.
         const heads=(batch.decision.facts??[]).flatMap(f=>{
@@ -263,7 +264,7 @@ export function topicQueue(redis: Pick<Redis, "eval">, prefix: string, processor
             [{key:address(facet),at:Date.parse(f.source.timestamp),hash:digest([f.source.id,f.facet])}]:[];
         });
         const withdrawals: Record<string, number> = {};
-        if (review) for (const turn of incoming.slice(0, batch.count)) {
+        if (review) for (const turn of batchTurns) {
           if(turn.scopeType!=="main" || batch.decision.facts?.some(f=>f.source.id===turn.id && f.facet)) continue;
           for (const slot of revoked(turn.user))
             withdrawals[slot] = Math.max(withdrawals[slot] ?? 0, Date.parse(turn.timestamp));
@@ -271,13 +272,13 @@ export function topicQueue(redis: Pick<Redis, "eval">, prefix: string, processor
         const reconsider = affectedScopes(receipts, withdrawals);
         const changed = !!reconsider.length || !!receipts.length || style !== undefined || !!batch.decision.facts?.length || batch.decision.groups.some(g => g.facts.length);
         const jobs = organizer && queue !== partition
-          ? pageJobs(incoming.slice(0, batch.count), batch.decision) : [];
+          ? pageJobs(batchTurns, batch.decision) : [];
         if (jobs.length && changed && organizer?.suggestions) {
           const revision = String(Number(await redis.eval("return redis.call('get',KEYS[1])", 1, bank + ":revision") ?? "0") + 1);
           for (const job of jobs) if (!job.goal && !job.deferred) job.discoverAt = revision;
         }
         const hashes = organizer?.suggestions && queue !== partition
-          ? admissions(incoming.slice(0, batch.count), batch.decision) : [];
+          ? admissions(batchTurns, batch.decision) : [];
         // Ineligible changes could supersede previous claims. Drop the
         // working set instead of reclassifying protected material.
         const plan = organizer?.suggestions ? JSON.stringify({ hashes, heads, review, withdrawals, reconsider, receipts:

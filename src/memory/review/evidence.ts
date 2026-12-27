@@ -4,7 +4,7 @@ import { sessions, messages, followUps, proactiveDeliveries } from "../../db/sch
 import { blocked, deniedDocuments } from "../barrier";
 import { admitted, day, owned, type Account, type Fact, type Store } from "../pages/admission";
 import { validate } from "../pages/evidence";
-import { digest } from "../pages/ownership";
+import { digest } from "../evidence";
 import { stamp } from "../pages/suggestions";
 import type { Request } from "../pages/catalog";
 import { dimension, code, event, rules, signalHash, type Context, type Code, type Event } from "./signals";

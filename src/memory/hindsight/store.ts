@@ -217,10 +217,9 @@ export function topicBank(baseURL: string, apiKey: string | undefined, bank: str
     // A follow-up switches ranking within the same partition. Snapshots keep their own budget.
     const options = mode === "snapshot" ? { budget: "low", max_tokens: 900 } :
       expand ? { ...recallOptions, prefer_observations: false } : { ...recallOptions, max_tokens: candidateTokens };
-    const scoped = reviewSnapshots;
     const data = await request("POST", "/memories/recall", { query, ...options,
-      ...(scoped && { include: recallOptions.include }) }, 3000, signal);
-    if (scoped) {
+      ...(reviewSnapshots && { include: recallOptions.include }) }, 3000, signal);
+    if (reviewSnapshots) {
       // Recall can omit metadata. Re-read the source records to keep
       // declarations out of frozen prompts, including linked observations.
       const rows = z.array(z.object({ type: z.string(), id: z.string(), source_fact_ids: z.array(z.string()).nullish() })).parse(data.results);
@@ -263,7 +262,8 @@ export function topicBank(baseURL: string, apiKey: string | undefined, bank: str
     }));
   };
 
-  const maintain = maintenance(request, async () => (await directory()).map(p => ({ ...p, id: p.tag })), savePage,
+  const maintain = maintenance(request, async () =>
+    (await directory()).map(({ tag: id, title, scope, stale }) => ({ id, title, scope, stale })), savePage,
     settleMs, compactChars, async (source, text) => (await prepare([source]))(source, text), current, current ? upgradeQuery : undefined);
   const evidence: TopicEvidence = {
     async titles(signal) {

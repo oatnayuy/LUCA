@@ -88,13 +88,14 @@ export async function discover(redis: Store, root: string, request: Request, mod
     const used = new Set<string>();
     for (const item of output.suggestions.slice(0, 3)) {
       const parsed = title.safeParse(item.title);
-      const refs = [...new Set(item.evidence)].map(i => live[i - 1]);
+      const indices = [...new Set(item.evidence)];
+      const refs = indices.map(i => live[i - 1]);
       if (!parsed.success || refs.length < 2 || refs.some(l => !l || used.has(l.id)) ||
-        new Set([...new Set(item.evidence)].map(i => norm(facts[i - 1].text))).size < 2 ||
+        new Set(indices.map(i => norm(facts[i - 1].text))).size < 2 ||
         named(pages, parsed.data) || drafts.some(d => norm(d.title) === norm(parsed.data)) ||
         await skippedTitle(redis, root, parsed.data)) continue;
       refs.forEach(l => used.add(l.id));
-      drafts.push({ catalog: catalogStamp(pages), title: parsed.data, folder: item.folder, links: refs });
+      drafts.push({ catalog, title: parsed.data, folder: item.folder, links: refs });
     }
   }
   await redis.eval(`
@@ -143,5 +144,5 @@ export async function consume(redis: Store, root: string, request: Request, deni
     for i=3,#KEYS do redis.call('set',KEYS[i],'1','EX',2592000) end
     return 1`, 3 + tombstones.length, root + ":revision", key(root),
     skipped(root, suppression(draft)), ...tombstones, pool.revision, JSON.stringify(pool), JSON.stringify(next));
-  if (ok) return { draft, facts };
+  if (ok) return true;
 }

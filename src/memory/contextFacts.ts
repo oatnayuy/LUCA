@@ -2,7 +2,7 @@ import { deniedDocuments, blocked, pageWritesHeld } from "./barrier";
 import { admitted, day, type Account, type Store } from "./pages/admission";
 import { validate } from "./pages/evidence";
 import { type Pool,key } from "./pages/suggestions";
-import { digest } from "./pages/ownership";
+import { digest } from "./evidence";
 import type { Request } from "./pages/catalog";
 import { attribute, address, bind, field, meaning, resolveGroups } from "./grounding";
 import { rules } from "./review/signals";

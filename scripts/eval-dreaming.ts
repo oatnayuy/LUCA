@@ -55,7 +55,7 @@ const track = (model: ModelV4, kind: string) => wrapLanguageModel({ model, middl
     return result;
   },
 } });
-const memory = createMemoryService({ adapter, prefix, redis, model: track(models.gate, "在线提取"), topics: { record: recordSources(db) } });
+const memory = createMemoryService({ adapter, prefix, redis, model: track(models.gate, "在线提取") });
 const hs = async (path: string, method = "GET") => {
   const r = await fetch(env.HINDSIGHT_BASE_URL.replace(/\/$/, "") + "/v1/default/banks/" + partition + path,
     { method, signal: AbortSignal.timeout(30_000), headers: env.HINDSIGHT_API_KEY ? { Authorization: "Bearer " + env.HINDSIGHT_API_KEY } : {} });
@@ -102,11 +102,10 @@ async function seed() {
   const group = (title: string, facts: [number, string?][]) => ({ id: "topic:" + crypto.randomUUID(), title, scope: title,
     facts: facts.map(([i, text]) => ({ source: sources[i], text: text ?? turns[i], entities: [] })) });
   const groups = replay ? replayGroups(sources, ordered || burst) : suite.groups.map(([title, facts]) => group(title, facts));
-  const ignored = sources.slice(0, online).filter(t => !groups.some(g => g.facts.some(f => f.source.id === t.id))).map(t => t.id);
   await store.catalog();
   await store.save(groups);
   await Bun.write(dir + "/sources.json", JSON.stringify(sources.map(({ id, timestamp }) => ({ id, timestamp })), null, 2));
-  await recordSources(db)(partition, sources.slice(0, online), { groups, candidates: [], ignored, deferred: [] });
+  await recordSources(db)(partition, sources.slice(0, online), { groups });
   await Bun.write(dir + "/dialogue.md", turns.map((t, i) => (i + 1) + ". " + t).join("\n"));
   for (let i = online; i < sources.length; i += 5) {
     const batch = sources.slice(i, i + 5);

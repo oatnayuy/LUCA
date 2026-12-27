@@ -4,7 +4,7 @@ import { z } from "zod";
 import { untrusted } from "../context/untrusted";
 import { StyleChangeSchema } from "./replyStyle";
 import type { StyleChange } from "./replyStyle";
-import { learning, negative, restrictedSpeech } from "./review/signals";
+import { type LegacyLearning, negative, restrictedSpeech } from "./review/signals";
 import { attribute, facetInput, facetsGuide } from "./grounding";
 import { retentionPolicy } from "./retention";
 
@@ -22,9 +22,7 @@ export type Topic = { id: string; title: string; scope: string };
 export type History = { recent: string[]; previous: Turn[]; deferred: Turn[]; suppressReply?: boolean };
 type RetainedFact = { facet?:string; reviewed?:boolean; source: Turn; text: string; entities: string[] };
 export type Decision = {
-  // Older queued plans have no provenance for automatic activation.
-  learning?: (Omit<z.infer<typeof learning>,"period"|"basis"|"kind"> &
-    Partial<Pick<z.infer<typeof learning>,"period"|"basis"|"kind">>)[];
+  learning?: LegacyLearning[];
   // Present (including []) on every new plan. Groups are for legacy replay only.
   facts?: RetainedFact[];
   candidates: Topic[];
@@ -312,8 +310,6 @@ export async function extractFacts(model: LanguageModel, turns: Turn[], previous
         if(!safe)continue;
       }
       row.facet=JSON.stringify({...value,origin:t.scopeType});
-      // Retain event history, but only scoped memory may supply standing defaults.
-      if(!scoped && value.kind!=="choice")row.reviewed=true;
     }
   }
   return { facts, candidates: [], groups: [], ignored, deferred,

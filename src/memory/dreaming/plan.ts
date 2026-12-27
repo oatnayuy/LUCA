@@ -204,9 +204,9 @@ export function compile(review: Review, policy: Policy, proposals: Proposal[]) {
   const additions = new Set([...facts.map(f => f.text), ...(review.excluded ?? [])]);
   const moves = new Map<string, string>();
   let rejected = 0;
-  function destination(p: Proposal, allowCreate: boolean) {
+  function destination(p: Proposal) {
     if (p.topic) return topics[p.topic - 1];
-    if (!allowCreate || changes.length + 2 > policy.maxEdits || !p.title.trim() || !p.scope.trim() || p.title.length > 96 || p.scope.length > 400) return;
+    if (changes.length + 2 > policy.maxEdits || !p.title.trim() || !p.scope.trim() || p.title.length > 96 || p.scope.length > 400) return;
     if (!created.has(p.title)) {
       const to = { id: "topic:" + crypto.randomUUID(), title: p.title, scope: p.scope };
       created.set(p.title, to);
@@ -237,7 +237,7 @@ export function compile(review: Review, policy: Policy, proposals: Proposal[]) {
       if (p.op === "add") {
         if (!policy.omissions || refs.length !== 1 || !text.includes(p.text)) return false;
       } else if (!target || policy.inference === "off" || refs.length < (policy.inference === "conservative" ? 3 : 2)) return false;
-      const dest = destination(p, true);
+      const dest = destination(p);
       if (!dest || communication(dest.id)) return false;
       const topic = (p.op === "infer" ? "hypothesis:" : "") + dest.id;
       changes.push({ kind: "add", document: "dream-" + key(id + p.op + p.text), text: p.text,
@@ -250,7 +250,7 @@ export function compile(review: Review, policy: Policy, proposals: Proposal[]) {
     let to: string;
     if (p.op === "move") {
       if (p.topic ? !policy.merge : !policy.split || communication(f.topic)) return false;
-      const dest = destination(p, policy.split);
+      const dest = destination(p);
       if (!dest || communication(dest.id) !== communication(f.topic) || dest.id === f.topic || moves.get(dest.id) === f.topic) return false;
       to = dest.id;
       moves.set(f.topic, to);

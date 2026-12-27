@@ -59,7 +59,7 @@ services:
       timeout: 3s
       retries: 12
   langfuse-worker:
-    image: langfuse/langfuse-worker:4.88.0
+    image: langfuse/langfuse-worker:4.104.0
     restart: unless-stopped
     depends_on: &langfuse-depends
       langfuse-db: { condition: service_healthy }
@@ -92,7 +92,7 @@ services:
       LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: http://minio:9000
       LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE: "true"
   langfuse-web:
-    image: langfuse/langfuse:4.88.0
+    image: langfuse/langfuse:4.104.0
     restart: unless-stopped
     depends_on: *langfuse-depends
     ports:

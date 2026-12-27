@@ -45,7 +45,7 @@ const node = z.object({ id: z.string(), name: z.string(), tags: z.array(z.string
 const hits = z.object({ results: z.array(z.object({ id: z.string(), name: z.string(), snippet: z.string() })) });
 
 export function topicBank(baseURL: string, apiKey: string | undefined, bank: string, settleMs = 120_000, options?: PageOptions,
-  candidateTokens: number = recallOptions.max_tokens, denied?: () => Promise<Set<string>>) {
+  candidateTokens: number = recallOptions.max_tokens, denied?: () => Promise<Set<string>>, reviewSnapshots = false) {
   if (!Number.isSafeInteger(candidateTokens) || candidateTokens <= 0) throw new RangeError("Invalid recall budget");
   const current = options?.pageMode === "current";
   const compactChars = current ? 0 : options?.compactPageChars ?? 0;
@@ -155,7 +155,7 @@ export function topicBank(baseURL: string, apiKey: string | undefined, bank: str
     // Message IDs are server-issued primary keys. Number claims within each
     // source so regrouping a batch cannot renumber another message's documents.
     const ordinals = new Map<string, number>();
-    await retain(facts.map(({ text, source, entities }) => {
+    await retain(facts.map(({ text, source, entities, reviewed, facet }) => {
       const index = ordinals.get(source.id) ?? 0;
       ordinals.set(source.id, index + 1);
       return {
@@ -164,7 +164,7 @@ export function topicBank(baseURL: string, apiKey: string | undefined, bank: str
         entities: entities.map(text => ({ text })), resolve_entities: false,
         // HS renders mentioned_at to minutes in reflect. Keep the original instant
         // in metadata as well, without rewriting the source text or event date.
-        metadata: { session_id: source.sessionId, message_id: source.id, source_timestamp: source.timestamp },
+        metadata: { session_id: source.sessionId, message_id: source.id, source_timestamp: source.timestamp, ...(facet && {facet}), ...(reviewed && { review: "v1" }) },
       };
     }));
   }
@@ -217,7 +217,24 @@ export function topicBank(baseURL: string, apiKey: string | undefined, bank: str
     // A follow-up switches ranking within the same partition. Snapshots keep their own budget.
     const options = mode === "snapshot" ? { budget: "low", max_tokens: 900 } :
       expand ? { ...recallOptions, prefer_observations: false } : { ...recallOptions, max_tokens: candidateTokens };
-    return decodeEvidence(await request("POST", "/memories/recall", { query, ...options }, 3000, signal), mode === "history", await denied?.());
+    const scoped = reviewSnapshots;
+    const data = await request("POST", "/memories/recall", { query, ...options,
+      ...(scoped && { include: recallOptions.include }) }, 3000, signal);
+    if (scoped) {
+      // Recall can omit metadata. Re-read the source records to keep
+      // declarations out of frozen prompts, including linked observations.
+      const rows = z.array(z.object({ type: z.string(), id: z.string(), source_fact_ids: z.array(z.string()).nullish() })).parse(data.results);
+      const sources = (r: typeof rows[number]) => r.type === "world" ? [r.id] : r.source_fact_ids ?? [];
+      const ids = [...new Set(rows.flatMap(sources))].slice(0, 96);
+      if (!ids.length) return [];
+      const { items } = z.object({ items: z.record(z.string(), z.object({
+        id: z.string(), state: z.string(), metadata: z.object({ review: z.string().optional() }).nullish(),
+      })) }).parse(await request("POST", "/memories/get", { ids }, 1000, signal));
+      data.results = data.results.filter((_: unknown, i: number) => sources(rows[i]).length &&
+        sources(rows[i]).every(id => items[id]?.id === id && items[id].state === "valid" &&
+          items[id].metadata && items[id].metadata?.review !== "v1"));
+    }
+    return decodeEvidence(data, mode === "history", await denied?.());
   };
 
   const searchNotes: MemoryStore["searchNotes"] = async (query, tags, signal) => {

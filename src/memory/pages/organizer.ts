@@ -1,5 +1,7 @@
-import { consume, discover, type Command } from "./suggestions";
-import { managedKey, refreshReceipt, writtenVersion, rememberGeneration, setLocked } from "./ownership";
+import { dreamWorker, type DreamMode } from "./dream";
+import { admitted, owned, type Account } from "./admission";
+import { choice, consume, discover, type Command } from "./suggestions";
+import { pageBasis, sourceKey, visiblePages, managedKey, refreshReceipt, writtenVersion, rememberGeneration, setLocked } from "./ownership";
 import { deniedDocuments, blocked, hiddenPages, staleInputs, pageWritesHeld } from "../barrier";
 import type { LanguageModel } from "ai";
 import type Redis from "ioredis";
@@ -13,9 +15,11 @@ import { connection, create, directory, initialize, reuse, type Request } from "
 import { citations, coverage, cursor, validate, fingerprint, identities, frontier, reviewKey, sources } from "./evidence";
 import { resolve, selectPage, supported, type Target } from "./selection";
 
-export type OrganizerConfig = { suggestions?: boolean; db: Database; baseURL: string; apiKey?: string };
+export type OrganizerConfig = { review?: import("../review/signals").Policy; suggestions?: boolean; dreaming?: DreamMode; db: Database; baseURL: string; apiKey?: string };
 export type Organizer = ReturnType<typeof memoryOrganizer>;
 const outcomes = {
+  advisory:"仅供参考，未拆分或归档任何页面。",
+  compared: "两页可能涉及同一专题，请对照原笔记。没有合并或修改页面。",
   protected: "页面已锁定、来源不明或已被手动修改，未覆盖原文。",
   expired: "建议已过期或已处理，请重新查看。", rejected: "已拒绝这条建议。",
   locked: "已锁定笔记。", unlocked: "已解除笔记锁定。",
@@ -54,15 +58,16 @@ const operation = z.object({ operation_id: z.string(), status: z.string(), menta
 type Review = (id: string, change?:
   | { previous: string; pending: string }
   | { from: string; to?: string }
-  | { digest: string; progress: string; previous?: string; stamp?: string }) => Promise<string | undefined>;
+  | { digest: string; progress: string; basis: string; previous?: string; stamp?: string }) => Promise<string | undefined>;
 
 async function advance(job: Work, request: Request, bank: string, model: LanguageModel, signal: AbortSignal,
   checkpoint: () => Promise<void>, review: Review, hidden: Set<string>, denied: Set<string>,
-  redis: Pick<Redis, "get" | "eval">, root: string): Promise<Work["outcome"]> {
+  redis: Pick<Redis, "get" | "eval">, root: string, account: Account): Promise<Work["outcome"]> {
   if (job.deferred) return "clarify";
   const catalog = await directory(request, !job.submitted);
   const observed = catalog.pages; // Include hidden identities in the race check, never in selection.
-  catalog.pages = catalog.pages.filter(p => !hidden.has(p.pageId));
+  catalog.pages = job.submitted ? catalog.pages.filter(p => !hidden.has(p.pageId))
+    : await visiblePages(redis, root, observed, hidden, account, request);
   if (!job.submitted) {
     const cmd = job.command;
     if (job.control && !cmd) return "expired";
@@ -71,9 +76,12 @@ async function advance(job: Work, request: Request, bank: string, model: Languag
       if (!target || !await setLocked(redis, root, request, target, cmd.action === "lock")) return "protected";
       return cmd.action === "lock" ? "locked" : "unlocked";
     }
-    const suggested = cmd && await consume(redis, root, request, denied, observed, cmd);
+    const suggested = cmd && await choice(redis, root, request, denied, catalog.pages, cmd, account);
     if (cmd && !suggested) return "expired";
-    if (cmd?.action === "reject") return "rejected";
+    if (cmd && (cmd.action === "reject" || suggested?.draft.kind === "compare" || suggested?.draft.kind==="split" || suggested?.draft.kind==="archive")) {
+      if (!await consume(redis, root, request, denied, catalog.pages, cmd, account)) return "expired";
+      return cmd.action === "reject" ? "rejected" : suggested?.draft.kind==="compare"?"compared":"advisory";
+    }
     const propose = !job.goal && !job.discovered && job.discoverAt && job.discoverAt === job.revision && job.documents.length;
     if (!job.goal && !catalog.pages.length && !propose) return "unrelated";
     if (job.goal === "append" && !catalog.pages.length) return "missing";
@@ -86,13 +94,18 @@ async function advance(job: Work, request: Request, bank: string, model: Languag
       f.metadata.session_id === job.sessionId && f.metadata.message_id === job.id);
     if (propose) {
       job.discovered = true;
-      try { await discover(redis, root, request, model, signal, job.revision!, incoming, catalog.pages, denied); }
+      try { await discover(redis, root, request, model, signal, job.revision!, incoming, catalog.pages, denied, account); }
       catch { console.warn("page_suggestion_failed"); }
     }
     if (!job.goal && !catalog.pages.length) return "unrelated";
-    const selection = await selectPage(model, signal, subject, job.goal, catalog.pages, facts, job.documents);
+    const append = suggested?.draft.kind === "append";
+    const selection = await selectPage(model, signal, subject, append ? "append" : job.goal, catalog.pages, facts, job.documents);
     const scan = await frontier(request, incoming).catch(() => undefined);
     if (suggested && !scan?.matches(facts)) return "expired";
+    // HS can independently retrieve world rows outside the cited subset.
+    // Even an approved title cannot authorize foreign or masked material.
+    if (suggested && scan && (scan.rows.some(f => blocked(denied, f.document_id, f.id, f.text)) ||
+      (await owned(account, scan.rows)).length !== scan.total)) return "incomplete";
     const { before, now, total, incremental } = scan ?? {};
     if (selection.unaffected && incoming.length && before && now) {
       for (const page of selection.unaffected) {
@@ -102,7 +115,8 @@ async function advance(job: Work, request: Request, bank: string, model: Languag
       }
     }
     if ("outcome" in selection) return selection.outcome;
-    const { force } = selection;
+    if (suggested && selection.target.pageId !== suggested.draft.pages?.[0]?.pageId) return "expired";
+    const force = append || selection.force;
     // Preserve the approved subject and all its sources.
     const target: Target = suggested && !selection.target.pageId
       ? { title: suggested.draft.title, folder: suggested.draft.folder } : selection.target;
@@ -111,6 +125,8 @@ async function advance(job: Work, request: Request, bank: string, model: Languag
     if (suggested && (!cmd || cmd.expires <= Date.now() || !now)) return "expired";
     const current = await directory(request);
     const page = resolve(current.pages, target);
+    if (suggested && (page?.pageId !== suggested.draft.pages?.[0]?.pageId ||
+      !await choice(redis, root, request, denied, current.pages.filter(p => !hidden.has(p.pageId)), cmd!, account))) return "expired";
     if (page && hidden.has(page.pageId)) return "incomplete";
     // Reconsider concurrent changes before allocating a synonym.
     if (!page && current.pages.some(p => !observed.some(o => o.pageId === p.pageId && o.title === p.title))) return;
@@ -135,6 +151,8 @@ async function advance(job: Work, request: Request, bank: string, model: Languag
       job.updating = true;
       await review(page.pageId);
     }
+    // A transient model/HS read failure must not spend the user's choice.
+    if (cmd && !await consume(redis, root, request, denied, (await directory(request)).pages.filter(p => !hidden.has(p.pageId)), cmd, account)) return "expired";
     job.submitted = true;
     await checkpoint();
     const result = page ? await reuse(request, page, force, !job.receipt?.startsWith("pending:") && !!previousCitations && incremental && !page.failed)
@@ -181,6 +199,8 @@ async function advance(job: Work, request: Request, bank: string, model: Languag
       f.text === d.text && f.document_id === d.document && f.metadata.session_id === d.session &&
       f.metadata.message_id === d.message))) return "unknown";
   if ([...note.facts, ...dependencies].some(f => blocked(denied, f.document_id, f.id, f.text))) return "incomplete";
+  if (job.control && (await admitted(account, redis, dependencies.filter(f => required.includes(f.id)))).length !== required.length)
+    return "expired";
   const approved = !missing && await supported(model, signal, job.control ? page.title : job.user, required, note);
   // A negative audit must revoke even an older signature for the same bytes.
   if (!approved) await review(page.pageId);
@@ -200,7 +220,8 @@ async function advance(job: Work, request: Request, bank: string, model: Languag
   // cannot reset a gap unless every row is cited or explicitly excluded.
   const complete = final.facts.length === progress.total || continuous || proof?.complete;
   const repairing = job.receipt?.startsWith("pending:");
-  const signature = { digest: digest + ":" + identities(final.facts), progress: cursor(bank, latest, progress.now) };
+  if (job.control && (await owned(account, final.facts)).length !== final.facts.length) return "expired";
+  const signature = { basis: pageBasis(final.facts), digest: digest + ":" + identities(final.facts), progress: cursor(bank, latest, progress.now) };
   if (!approved || !complete || repairing) {
     if (!job.updating || !job.operation || !job.receipt || !proof) return "unknown";
     const priorStamp = repairing ? job.receipt.split(":")[1] : job.receipt;
@@ -232,6 +253,7 @@ export function memoryOrganizer(config: OrganizerConfig, prefix: string, redis: 
     if (!raw) return;
     const signal = AbortSignal.timeout(45_000);
     const job: Work = JSON.parse(raw);
+    const account = { db: config.db, prefix, bank };
     const revision = root + bank + ":revision";
     const review: Review = async (id, change) => {
       const key = reviewKey(prefix, bank, id);
@@ -255,12 +277,14 @@ export function memoryOrganizer(config: OrganizerConfig, prefix: string, redis: 
             if redis.call('get', KEYS[6]) ~= ARGV[6] then return 0 end
             redis.call('set', KEYS[6], ARGV[7])
           end
+          if ARGV[9]=='1' or redis.call('exists',KEYS[7])==1 then redis.call('set',KEYS[7],ARGV[8]) end
           redis.call('mset', KEYS[2], 'v5:' .. ARGV[4], KEYS[4], 'baseline:' .. ARGV[5])
         else redis.call('del', KEYS[2], KEYS[4]) end
-        return ''`, 6, keys[0], key, revision, key + ":checked", key + ":excluded", managedKey(root + bank, id), token, job.revision ?? "",
+        return ''`, 7, keys[0], key, revision, key + ":checked", key + ":excluded", managedKey(root + bank, id),
+        sourceKey(root + bank, id), token, job.revision ?? "",
         ...(!change ? ["clear"] : "pending" in change ? ["reject", change.previous, change.pending] :
           "from" in change ? ["check", change.from, change.to ?? ""] :
-          ["sign", change.digest, change.progress, change.previous ?? "", change.stamp ?? ""]));
+          ["sign", change.digest, change.progress, change.previous ?? "", change.stamp ?? "", change.basis, job.control ? "1" : "0"]));
       if (typeof result !== "string") throw new Error("Lost page lease or revision");
       return result || undefined;
     };
@@ -275,6 +299,18 @@ export function memoryOrganizer(config: OrganizerConfig, prefix: string, redis: 
       // immediately before submitting any native generation.
       if (args[0] === "POST" && (args[1] === "/pages" || args[1].endsWith("/refresh")) &&
         await pageWritesHeld(config.db, bank, undefined, checked)) throw new Error("Page sources changed");
+      if (job.control && args[0] === "POST" && (args[1] === "/pages" || args[1].endsWith("/refresh"))) {
+        const denied = await deniedDocuments(config.db, bank);
+        const { verified } = await validate(checked, [], job.required!);
+        const live = await admitted(account, redis, [...verified.values()]);
+        if (job.revision !== await redis.get(revision) || !job.command || !("expires" in job.command) ||
+            job.command.expires <= Date.now() || !job.dependencies?.every(d => live.some(f => f.id === d.id &&
+              f.document_id === d.document && f.metadata.message_id === d.message && f.metadata.session_id === d.session &&
+              f.text === d.text && !blocked(denied, d.document, d.id, d.text)))) throw new Error("Expired suggestion");
+        const page = resolve((await directory(checked)).pages, job.target!);
+        if (page?.pageId !== job.target?.pageId || (page && await refreshReceipt(redis, root + bank, checked,
+          page, bank, [], () => true) !== job.receipt)) throw new Error("Suggestion target changed");
+      }
       if (args[0] === "POST" && args[1].endsWith("/refresh") && job.receipt && job.target?.pageId) {
         const id = job.target.pageId;
         if (job.receipt.startsWith("pending:")) {
@@ -311,7 +347,7 @@ export function memoryOrganizer(config: OrganizerConfig, prefix: string, redis: 
       const hidden = await hiddenPages(config.db, bank);
       // HS page generation reads the bank independently. Do not submit it
       // while a withheld document could become fresh grounding.
-      const restricted = await pageWritesHeld(config.db, bank, undefined, request).catch(() => true);
+      const restricted = await pageWritesHeld(config.db, bank, undefined, job.control ? undefined : request).catch(() => true);
       const report = job.goal && await receipt(config.db, prefix, bank, job);
       if (job.goal && !report) return await checkpoint(true);
       const fact = job.control ? "" : job.documents.length ? "已保存本轮事实。" : "本轮没有新增事实。";
@@ -331,7 +367,7 @@ export function memoryOrganizer(config: OrganizerConfig, prefix: string, redis: 
         const current = await redis.get(revision) ?? "0";
         if (!job.submitted) job.revision = current;
         job.outcome = job.revision === current
-          ? await advance(job, request, bank, model, signal, checkpoint, review, hidden, await deniedDocuments(config.db, bank), redis, root + bank) : "unknown";
+          ? await advance(job, request, bank, model, signal, checkpoint, review, hidden, await deniedDocuments(config.db, bank), redis, root + bank, account) : "unknown";
       } catch {
         console.warn("memory_page_check_failed", { attempt: job.attempts });
       }
@@ -346,5 +382,8 @@ export function memoryOrganizer(config: OrganizerConfig, prefix: string, redis: 
       await redis.eval("if redis.call('get', KEYS[1]) == ARGV[1] then redis.call('del', KEYS[1]) end", 1, keys[0], token);
     }
   }
-  return { step, suggestions: config.suggestions, recover: () => recoverRequests(config.db, prefix, ingest) };
+  const idle = config.dreaming === "idle";
+  const dream = config.suggestions && (idle || config.dreaming === "on-demand")
+    ? dreamWorker(config, prefix, redis, idle) : undefined;
+  return { step, config, suggestions: config.suggestions, dream, idle, recover: () => recoverRequests(config.db, prefix, ingest) };
 }

@@ -1,3 +1,5 @@
+import { personal } from "./review/signals";
+import { reviewRuntime } from "./review/runtime";
 import { eraser } from "./forget";
 import { staleInputs } from "./barrier";
 import type { LanguageModel } from "ai";
@@ -38,11 +40,12 @@ export function createMemoryService({ adapter, prefix, redis, model, topics, org
     return {
       reconcile: storage.reconcile,
       plan(turns, history) {
-        return extractFacts(model, turns, history.previous, history.deferred.length);
+        return extractFacts(model, turns, history.previous, history.deferred.length, !!organizer?.review, !!organizer);
       },
       async save({ facts, groups }) {
         if (facts !== undefined) {
-          if (facts.length) await storage.saveFacts(facts.map(forStorage));
+          if (facts.length) await storage.saveFacts(facts.map(f => ({ ...forStorage(f),
+            ...(f.facet && {facet:f.facet}), ...(organizer?.review && (f.reviewed || (!f.source.scopeType && personal(f.source.user))) && { reviewed: true }) })));
           return;
         }
         if (groups.length) await storage.save(groups.map(({ id, title, scope, facts }) => ({
@@ -55,6 +58,7 @@ export function createMemoryService({ adapter, prefix, redis, model, topics, org
     (...args) => memory.ingestTurnAsync(...args)) });
 
   const memory: MemoryProvider = {
+    review: organizer?.review && reviewRuntime(organizer, prefix, redis, model),
     ...(deletion && { async forget(owner, id, text, signal, check) {
       await queue.flush(memoryKey(prefix, owner));
       return deletion.forget(owner, id, text, signal, check);
@@ -93,6 +97,8 @@ export function createMemoryService({ adapter, prefix, redis, model, topics, org
         return;
       }
       queue.enqueue(key, {
+        ...(source?.previous && { previous: source.previous }),
+        ...(source?.observation && { observation: source.observation }),
         id: source?.messageId ?? crypto.randomUUID(), sessionId: scope.id, scopeType: scope.scopeType,
         timestamp: source?.timestamp ?? new Date().toISOString(), ...(source?.priorReply !== undefined && { priorReply: source.priorReply }),
         ...(source?.goal && { goal: source.goal }), ...(source?.noPage && { noPage: true }),

@@ -10,7 +10,10 @@ export type Request = (method: string, path: string, body?: object, timeout?: nu
 export function connection(baseURL: string, apiKey: string | undefined, bank: string, signal: AbortSignal): Request {
   const url = baseURL.replace(/\/$/, "") + "/v1/default/banks/" + encodeURIComponent(bank);
   return async (method, path, body, timeout = 2500) => {
-    const response = await fetch(url + path, {
+    const endpoint = path === "/review/reflect"
+      ? baseURL.replace(/\/$/, "") + "/ext/luca/" + encodeURIComponent(bank) + "/reflect"
+      : url + path;
+    const response = await fetch(endpoint, {
       method, redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
       headers: { "Content-Type": "application/json", ...(apiKey && { Authorization: "Bearer " + apiKey }) },
       body: body && JSON.stringify(body),

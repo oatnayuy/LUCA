@@ -57,11 +57,46 @@ The consumer checkpoints the target and required sources before submission. It r
 
 In the standard gateway, successful eligible fact batches can also propose notes. The proposal step sees at most 16 recent verified fact references (seven days), the directory and no transcript. It can emit zero to three suggestions with at least two distinct supporting facts. This window is shared by Main and Side. It is independent of the legacy Dreaming worker. A later bank revision invalidates outstanding proposals until reconsidered. A skipped or failed review can miss a useful subject. It does not roll back the retained facts.
 
-Ask what is worth organizing in the current chat. The foreground `page_suggestions` tool lists suggestions on demand. Use `整理第一条` or `拒绝第一条` on the next turn (also 二/三 or 1/2/3). The display expires after ten minutes and cannot be confirmed in another session. A selection is single-use, even if the organizer cannot finish. Rejection removes those references from the window and suppresses the normalized title for 30 days. A new explicit request can still organize the subject. Suggestions are never temporary HS pages. Visible replies and tool results remain in that chat. Selected pages and their titles are shared across the account.
+Ask what is worth organizing in the current chat. The foreground `page_suggestions` tool lists suggestions on demand. Use `整理第一条` or `拒绝第一条` on the next turn (also 二/三 or 1/2/3). The display expires after ten minutes and cannot be confirmed in another session. A selection is single-use, even if the organizer cannot finish. Rejection removes the references from the window and suppresses the same normalized facts and proposal for 30 days. A new explicit request can still organize the subject. Suggestions are never temporary HS pages. Visible replies and tool results remain in that chat. Selected pages and their titles are shared across the account.
 
 Use `锁定《标题》` and `解锁《标题》` for a uniquely named managed page. Check the inbox for the actual result. A lock prevents LUCA from refreshing the page. Changed, ambiguous and unrecognized pages are protected, including during erasure. Affected pages can remain hidden pending manual review. Unlocking cannot claim a manually created or edited page. Only a verified LUCA generation with matching identity and body can be managed. External concurrent edits are not transactional with HS. Use serialized writers.
 
 This version adds Redis ownership receipts and short-lived references. No SQL migration is needed. Drain all pending memory work before switching versions, including control tasks. Never mix old and new consumers. Existing pages without receipts remain readable but protected. Loss of Redis receipts also protects pages, and discards active suggestions. Back up Redis with the other stores.
+
+### Account Dreaming V1
+
+Send these exact commands as the entire message. Only the server can interpret a decision. The model cannot authorize changes through tool arguments.
+
+| User text | Effect |
+| --- | --- |
+| `复盘` or `深度复盘` | Queue a bounded account review. A second request for the same revision shares its result. |
+| `查看复盘` | Show up to six reviewed defaults and proposals with an ID, status, support, opposition and expiry. |
+| `查看复盘依据 <id>` | Check up to sixteen dated source fingerprints and event categories without opening chat transcripts. |
+| `确认复盘 <id>` | Confirm a pending version. Conflicts cannot be activated. |
+| `拒绝复盘 <id>`, `纠正复盘 <id>`, `撤回复盘 <id>` or `回滚复盘 <id>` | Return to defaults and suppress the supporting records. State a replacement separately. |
+| `遗忘复盘 <id>` | Disable the conclusion and delete its supporting review records from HS. Repeat the command if interrupted. To remove underlying personal facts, use ordinary memory erasure separately. |
+| `回滚专题《标题》` | Lock and remove an editable LUCA page from the shared directory. Retain original HS content. |
+
+Replace `<id>` with the displayed 16 hex digits. A Skill is always a proposal. Confirmation never installs anything. Rollback never restores an older unverified version. Re-run review after a change. Existing delivered replies and the user's own statements remain history.
+
+V1 uses the normal turn processor and stores only typed receipts in an account-specific HS bank suffixed `-review`. Legacy feedback must be the next user turn in the same session within a day, exactly `上次操作有用` or `上次操作有误`, after one supported memory lookup, task dispatch or status query. This captures intent category, outcome, and a hashed task link when available. It omits arguments and tool outputs. The 30-day admission window limits review, not physical HS retention.
+
+The extraction call also proposes at most one grounded semantic record per turn. A record has a literal span, speaker, domain, participant scope, polarity or replacement, duration and a server-defined code. The receipt stores a span digest. Quoted, temporary, ambiguous or unsupported claims must abstain. Ordinary authorized facts remain separate. Side cannot publish a persona even when the extractor misroutes style to facts. Whole private Side messages of ten or more non-punctuation characters require paraphrasing. Short fragments and semantic disclosure still need independent privacy controls.
+
+The review extension reads exact approved IDs in both banks and exposes numbered facts and signals. Only selected signal citations can support a finding. The server checks matching scope, identity, conflict, expiry and withdrawal. A single case stays pending. Low-impact activation needs independent support from two rooms. Addresses require confirmation. A correction starts a new evidence window within its scope. Experience expires after 14 days, other entries after 30. For active scoped hints the gate classifies the current request, then the runtime rechecks sources and versions. Unknown or mismatched scope fails closed. Only fixed labels enter the instruction, never user spans or model prose.
+
+A reminder change requires an earlier matching list and a single mutation. Feedback must follow the operation in the same room. A delivery claim additionally needs the authorized database revision and actual failure or delivery time within a day before feedback. The system reads this state during review and rechecks before use. A delivery does not prove the user read it. No feedback, ambiguity or a stale operation cannot authorize an action. The ordinary tool path requests a fresh list before reporting a change even when learning is off. No notification is sent by review.
+
+Configure `DREAMING_V1` as a JSON object. Defaults are `{"idleMinutes":15,"threshold":4,"cooldownSeconds":60,"maxTokens":1400}`. Add `"periodHours":168` to enable weekly review of changed accounts. Deep mode covers up to 64 world facts from 30 days and up to 96 receipts (ordinary mode 48). Reviews share one queue, one inference lease and the same per-account cooldown. No production idle or periodic reviews are enabled by default. Roll out the gateway and worker together. Preserve Redis along with PG and both HS banks, including review receipts, suppression markers, visibility and pending deletion records.
+
+#### Page suggestions
+
+The gateway uses `PAGE_DREAMING=on-demand` by default. Ask “最近有什么值得整理的？” to see current suggestions and queue one background check for the latest eligible account revision. Ask again after it finishes. No notification is sent. Select a number only from the latest display in the same conversation. A changed list requires a fresh display. `PAGE_DREAMING=off` keeps online suggestions alone. `idle` additionally schedules checks after 15 quiet minutes, with an activity check across the account. Leave `DREAMING_CONFIG` unset. No separate worker, cron job or database migration is required.
+
+- The two paths share three slots. Each cross-conversation suggestion needs distinct supporting facts from at least two sessions. A matching pending subject can gain evidence. “补充” is tied to a single editable page. “仅对照（疑似重复）” shows citation counts for two pages and can only acknowledge the comparison. Actual merges, edits, deletions and archives are outside discovery. The existing organizer handles approved selections, with HS generating the body. Normal authorized maintenance is unchanged.
+- The gateway records up to 128 digests of successfully retained eligible claims for up to 30 days. The background check takes one list page of 24 world rows, keeps recent evidence from seven days, and can use a single ranked query anchored on the newest eligible claim for up to eight additional facts within 30 days. Model input is limited to 12,000 fact characters and 64 page titles. It reads no conversation text. Older unregistered facts, private legacy banks and unsupported source shapes do not enter discovery. Restricted batches invalidate the working set. Erasure clears conclusions and rechecks remaining eligible evidence. Redis loss requires new evidence.
+- During discovery, display and execution, LUCA checks current native facts, source ownership and visibility. A restriction on the current turn does not establish a permanent HS access policy. After selection, HS independently retrieves same-bank world facts, including older ones. The organizer checks the bank inventory and source ownership before generation. It cannot confine HS to just the displayed facts. Avoid co-locating material that must never participate in native note generation. External mutations during an HS operation need separate coordination.
+- The topic poller claims one check per deployment prefix and uses a separate 45-second lease, a 30-second deadline and a one-minute account cooldown. It never waits for inference under the account write lock. A revision and pool comparison discards late results. After three failed attempts that revision pauses for an hour. New evidence can start a new check. A successful empty result also marks the revision reviewed. Limited recall and semantic model errors can miss subjects or corrections.
 
 ## Switching versions
 
@@ -69,7 +104,7 @@ This version adds Redis ownership receipts and short-lived references. No SQL mi
 2. Check the legacy `:topics:due` index, the new `:topics:sessions:due` index, bank session sets, pending plans, leases, `:topics:pages:due`, per-bank `:pages` lists, running `internal_memory` rows and native operations. Leave optional legacy maintenance disabled. The old topic classifiers and root-page readers are compatibility utilities.
 3. Before rollback stop new traffic and drain all new queues using this version. Old code cannot consume the new session queues. Keep any unresolved plans intact for recovery. Reverting code restores the old Side bank selection but cannot undo shared writes, quoted responses already delivered or persisted summaries. Restoring pre-switch visibility requires a separately reviewed data recovery plan.
 
-## Dreaming
+## Legacy tagged Dreaming
 
 The following settings describe the legacy tagged path. Leave it disabled for shared facts and explicit pages.
 
@@ -140,3 +175,11 @@ The following live evaluations incur model charges. They use local services and 
 For long and replay trials, add `--ordered` to select current-state pages and disable replacement, deduplication, expiration, and age-based demotion. Add `--same-minute` to place the turns within one minute. These options apply only to the trial.
 
 The trials call recall directly, so their scores cover memory quality independently of the agent's tool selection. DeepEval GEval scores answers and pages separately from structural checks and keyword matches. Review `reports/dreaming-<id>/report.md` or `reports/dream-language-<id>/report.md` alongside the evidence, judgments, and usage records. For cost estimates, set `EVAL_PRICES_JSON` by model ID with rates per million uncached input, cached input, and output tokens, in that order. Models without configured rates remain unpriced.
+
+### Learning levels
+
+With review enabled, permitted low-risk, explicit Main preferences use a direct path once extraction and admission commit. A scoped semantic proposal must point to a user span and one retained fact, pass an independent semantic check, and match a server-defined code. Legacy direct forms still require a retained fact. The current version of a preference is scoped by dimension, topic, participants and period. Newer replacements and denials fence the previous version. Main and Side share allowed facts. Side cannot set a global reply style or manage account preferences. Sensitive candidates are not eligible for automatic settings.
+
+Send 查看学习记录 in Main to view active settings, observations, conflicts and pending proposals. Use 查看复盘依据 ID for a redacted explanation. 确认复盘 ID accepts a pending suggestion. 拒绝复盘 ID and 撤回复盘 ID dismiss the supporting material. To change a setting, use 纠正复盘 ID and then state the new preference separately. 禁止学习 ID persists a scope digest to block future learning in that category. 遗忘复盘 ID removes the reviewed support documents, separate from erasing facts. These commands do not delete explicit reminders or grant execution privileges. A Skill remains a proposal only.
+
+A single inferred choice is observational. Independent, matching sources are required for automatic inference through native Reflect. A verified failed reminder can trigger a narrow check on a related request without a learned habit. This reads current authorized receipts, not a user's delivery claim. Review does not send notifications. Deletion can clear the affected reminder's authorization quote without cancelling the reminder itself.

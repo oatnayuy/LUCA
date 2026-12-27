@@ -16,6 +16,8 @@ x-inference: &inference
   CONTEXT_THRESHOLD_TOKENS:
   KEEP_RECENT_TOKENS:
   PROACTIVE_CONFIG:
+  DREAMING_V1:
+  PAGE_DREAMING: ${PAGE_DREAMING:-on-demand}
   DREAMING_CONFIG:
 
 x-service: &service

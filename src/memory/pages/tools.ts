@@ -28,7 +28,7 @@ export function memoryPageTurn(pages: ReturnType<MemoryPages>, input?: { text: s
   const unavailable = { status: "unavailable", guidance: "Use recall_memory for missing facts. Do not claim success." };
   const tools = {
     ...(controls && { page_suggestions: tool({
-      description: "Show proposed new notes on request (list), or relay an explicit selection, rejection, lock or unlock (manage). Never for quotes.",
+      description: "Show note suggestions (create, append or compare, never merge) and queue a cross-conversation check on request (list), or relay an explicit selection, rejection, lock or unlock (manage). Never for quotes.",
       inputSchema: z.strictObject({ action: z.enum(["list", "manage"]) }),
       async execute({ action }) {
         if (action === "manage") return manage();

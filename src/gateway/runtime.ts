@@ -1,3 +1,4 @@
+import { policy } from "../memory/review/signals";
 import { careRecovery, screenCare } from "../proactive/care";
 import { parseProactiveConfig } from "../proactive/config";
 import { parseDreamConfig } from "../memory/dreaming/config";
@@ -22,11 +23,14 @@ export function inferenceServices(env: WorkerEnv, redis: Redis, db?: Database) {
     appId: env.WECHAT_APP_ID, appSecret: env.WECHAT_APP_SECRET, redis, fallback: guardrails,
   }) : guardrails;
   const dreamConfig = parseDreamConfig(env.DREAMING_CONFIG);
-  const adapter = createHindsightAdapter({ db, baseURL: env.HINDSIGHT_BASE_URL, apiKey: env.HINDSIGHT_API_KEY,
+  const dreaming = env.PAGE_DREAMING ?? "on-demand";
+  if (dreamConfig.enabled && dreaming !== "off") throw new Error("Disable legacy Dreaming before using V1");
+  const review = !dreamConfig.enabled ? policy.parse(env.DREAMING_V1 ? JSON.parse(env.DREAMING_V1) : {}) : undefined;
+  const adapter = createHindsightAdapter({ reviewSnapshots: !!review, db, baseURL: env.HINDSIGHT_BASE_URL, apiKey: env.HINDSIGHT_API_KEY,
     settleMs: dreamConfig.settleMs, pages: dreamConfig.enabled
       ? { ...dreamConfig, order: db && dreamConfig.pageMode === "current" ? sourceOrder(db) : undefined } : undefined });
   const memory = createMemoryService({
-    organizer: db && { db, suggestions: true, baseURL: env.HINDSIGHT_BASE_URL, apiKey: env.HINDSIGHT_API_KEY },
+    organizer: db && { db, suggestions: true, review, dreaming, baseURL: env.HINDSIGHT_BASE_URL, apiKey: env.HINDSIGHT_API_KEY },
     adapter, topics: db ? {
       record: dreamConfig.enabled ? recordSources(db, dreamConfig.scopes) : undefined,
       recover: proactive.enabled && proactive.discovery?.enabled && proactive.discovery.mode === "care"
@@ -44,7 +48,7 @@ export function inferenceServices(env: WorkerEnv, redis: Redis, db?: Database) {
 export function runtimeGateway(env: GatewayEnv, db: Database, redis: Redis, dispatch: TaskDispatch) {
   const services = inferenceServices(env, redis, db);
   const gateway = createGateway({
-    memoryPages: createMemoryPages({ db, baseURL: env.HINDSIGHT_BASE_URL, apiKey: env.HINDSIGHT_API_KEY,
+    memoryPages: createMemoryPages({ db, dreaming: env.PAGE_DREAMING ?? "on-demand", baseURL: env.HINDSIGHT_BASE_URL, apiKey: env.HINDSIGHT_API_KEY,
       prefix: env.REDIS_PREFIX, redis }),
     ...services, db, redis, prefix: env.REDIS_PREFIX, dispatch, authSecret: env.AUTH_SECRET,
     sideStyle: env.SIDE_STYLE_REFRESH === "turn" ? { mode: "turn" } : undefined,

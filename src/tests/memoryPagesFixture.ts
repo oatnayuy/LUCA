@@ -39,6 +39,8 @@ function fixture(redis: ReturnType<typeof testTopicStore>, ...plans: object[]) {
   const calls: { bank: string; path: string; method: string; data: unknown }[] = [];
   const initial = fact("在北门集合。", 1);
   const state = {
+    rawReview: undefined as string | undefined,
+    reflect: undefined as ((query: string) => Promise<unknown>) | undefined,
     delta: [] as { id: string; updated_at: string }[], incomplete: false,
     seen: "2026-01-01T00:00:00Z", refreshed: "2026-01-02T00:00:00Z", operation: "completed", fail: "", failFolder: "", afterInsert: 201, body: "- " + initial.text,
     history: undefined as { previous_content: string; changed_at: string }[] | undefined,
@@ -47,7 +49,8 @@ function fixture(redis: ReturnType<typeof testTopicStore>, ...plans: object[]) {
   };
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
     const url = new URL(req.url);
-    const [, bank, path] = url.pathname.match(/^\/v1\/default\/banks\/([^/]+)(.*)$/)!;
+    const route = url.pathname.replace(/^\/ext\/luca\/([^/]+)\/reflect$/, "/v1/default/banks/$1/review/reflect");
+    const [, bank, path] = route.match(/^\/v1\/default\/banks\/([^/]+)(.*)$/)!;
     const data = req.method === "GET" ? undefined : await req.json();
     calls.push({ bank, path, method: req.method, data });
     const reply = Response.json.bind(Response);
@@ -59,6 +62,12 @@ function fixture(redis: ReturnType<typeof testTopicStore>, ...plans: object[]) {
     }
     const roots = banks.get(bank);
     if (!roots) return reply({ detail: "Bank '" + bank + "' not found" }, { status: 404 });
+    if (path === "/review/reflect" && state.reflect) {
+      const output = await state.reflect(data.query);
+      const ids = data.facts.map((f: { id: string }) => f.id);
+      return reply({ nonce: data.nonce, retrieved: ids, selected: ids, text: state.rawReview ?? JSON.stringify(output),
+        structured_output: output, structured_output_error: null });
+    }
     if (path === "/pages/tree") return reply({ roots });
     if (path === "/pages/folders") {
       const folder = { id: id("kf-"), kind: "folder", parent_id: null, name: data.name, tags: [], children: [] };

@@ -96,8 +96,15 @@ test("deletion keeps a sibling fact, transcript and reminder; suppresses discove
     expect(JSON.stringify(await search())).toContain("七号楼");
     const suggestions = f.env.REDIS_PREFIX + ":topics:" + f.bank + ":suggestions";
     await f.redis.set(suggestions, "withheld title");
+    const root = f.env.REDIS_PREFIX + ":topics:" + f.bank;
+    const due = f.env.REDIS_PREFIX + ":topics:dream:due";
+    await f.redis.zadd(root + ":admitted", Date.now(), "proof");
+    await f.redis.zadd(due, 0, f.bank);
+    await f.redis.mset(root + ":dream:ready", "1", root + ":dream:ask", "1");
     expect(await f.send()).toMatchObject({ status: "documents_deleted", deleted: 1 });
     expect(await f.redis.get(suggestions)).toBeNull();
+    expect(await f.redis.exists(root + ":admitted", root + ":dream:ready", root + ":dream:ask")).toBe(0);
+    expect(await f.redis.zscore(due, f.bank)).toBeNull();
     expect(await search()).toEqual({ matches: [] });
     expect(f.rows.map(r => r.text)).toEqual(["周三上课"]);
     expect((await f.rowsInSide()).length).toBe(1);
@@ -437,4 +444,24 @@ test("native page work needs a read-back of every isolated source and fails clos
     expect(await check()).toBe(true);
     expect(writes).toBe(1);
   } finally { await f.close(); }
+});
+
+test("A rejected edit with a non-disclosure directive cannot feed the next snapshot", async () => {
+  const text="请忘记寄存柜位置，也别再提它，练琴时间保留。";
+  const f=await fixture({...split,authority:text},{safe:false});
+  try {
+    f.rows[0].text=mix;
+    const cache=f.env.REDIS_PREFIX+":topics:"+f.bank+":history";
+    await f.redis.set(cache,mix);
+    expect(await f.send(text)).toMatchObject({status:"clarify",deleted:0});
+    expect(await f.redis.get(cache)).toBeNull();
+    expect(f.mode.writes).toBe(0);
+    expect(f.deletes).toBeEmpty();
+    expect(f.rows[0].text).toBe(mix);
+    expect([...await deniedDocuments(f.db,f.bank)]).toEqual([f.rows[0].document_id]);
+    const [room]=await f.db.select().from(sessions).where(eq(sessions.id,f.main.id));
+    expect(room.frozenMemorySnapshot).toBeNull();
+    expect(room.compactionSummary).toBeNull();
+    expect((await f.rowsInSide())[0].content).toContain("七号楼");
+  } finally {await f.close()}
 });

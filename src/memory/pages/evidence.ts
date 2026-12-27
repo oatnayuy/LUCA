@@ -6,7 +6,7 @@ const link = z.object({ id: z.uuid(), type: z.literal("world"), text: z.string()
 const current = link.extend({
   document_id: z.string().min(1), tags: z.array(z.string()).nullish(),
   mentioned_at: z.iso.datetime({ offset: true }),
-  metadata: z.object({ session_id: z.string().min(1), message_id: z.string().min(1) }),
+  metadata: z.object({ facet:z.string().optional(), session_id: z.string().min(1), message_id: z.string().min(1) }),
 }).refine(row => !row.tags?.some(t => /^(?:past|withdrawn|duplicate|hypothesis|weak|archive):/.test(t)));
 const source = current.and(z.object({ state: z.literal("valid"), tags: z.array(z.string()) }));
 const model = z.object({
@@ -112,7 +112,7 @@ export async function frontier(request: Request, incoming: Fact[] = []) {
   const stamp = (group: typeof rows) => group.length.toString().padStart(4, "0") + ":" + hash(group);
   const previous = rows.filter(r => !incoming.some(f => f.id === r.id));
   const fresh = rows.filter(r => incoming.some(f => f.id === r.id));
-  return { total, now: stamp(rows), latest: rows[0], matches,
+  return { total, rows, now: stamp(rows), latest: rows[0], matches,
     incremental: !!previous.length && !!fresh.length && fresh.every(r =>
       Date.parse(r.updated_at) > Date.parse(previous[0].updated_at)),
     before: fresh.length === incoming.length && matches(incoming) ? stamp(previous) : undefined };

@@ -1,3 +1,7 @@
+import { parseFacet,address } from "./grounding";
+import { digest } from "./pages/ownership";
+import { projection, affectedScopes, revoked, signals, saveSignals, signalHash } from "./review/signals";
+import { admissions } from "./pages/admission";
 import type Redis from "ioredis";
 import { pageJobs, type Organizer } from "./pages/organizer";
 import { mergeReplyStyle } from "./replyStyle";
@@ -62,11 +66,69 @@ const finish = `
     for _, job in ipairs(cjson.decode(ARGV[9])) do redis.call('rpush', KEYS[12], job) end
     redis.call('zadd', KEYS[13], 'NX', ARGV[5], ARGV[7])
   end
-  if #ARGV > 9 then
-    for i = 10, #ARGV do redis.call('hset', KEYS[10], ARGV[i], 0) end
+  if #ARGV > 10 then
+    for i = 11, #ARGV do redis.call('hset', KEYS[10], ARGV[i], 0) end
     redis.call('zadd', KEYS[9], ARGV[5], ARGV[7])
   end
   if ARGV[8] == '1' then redis.call('incr', KEYS[11]) end
+  if ARGV[10] ~= '' then
+    local plan = cjson.decode(ARGV[10])
+    local now = tonumber(ARGV[5])
+    if plan.reset then
+      redis.call('del', KEYS[14], KEYS[15], KEYS[17], KEYS[18], KEYS[19], KEYS[20], KEYS[22])
+      redis.call('zrem', KEYS[16], ARGV[7])
+    end
+    for slot, ts in pairs(plan.withdrawals) do
+      local old=tonumber(redis.call('hget',KEYS[25],slot) or '0')
+      if ts>old then redis.call('hset',KEYS[25],slot,ts) end
+      redis.call('expire',KEYS[25],2592000)
+    end
+    for _, slot in ipairs(plan.reconsider) do
+      redis.call('hset',KEYS[26],slot,redis.call('get',KEYS[11]))
+      redis.call('expire',KEYS[26],2592000)
+    end
+    for _,h in ipairs(plan.heads) do
+      local previous=redis.call('hget',KEYS[27],h.key)
+      if not previous or cjson.decode(previous).at < h.at then
+        redis.call('hset',KEYS[27],h.key,cjson.encode(h))
+      elseif previous and cjson.decode(previous).at == h.at and cjson.decode(previous).hash ~= h.hash then
+        redis.call('hset',KEYS[27],h.key,cjson.encode({at=h.at,hash="conflict"}))
+      end
+      redis.call('expire',KEYS[27],2592000)
+    end
+    local delta = #plan.hashes + #plan.receipts
+    local pause = plan.review and plan.review.idleMinutes * 60000 or 900000
+    if delta > 0 or #plan.reconsider > 0 then
+      for _, hash in ipairs(plan.receipts) do redis.call('zadd',KEYS[18],now,hash) end
+      redis.call('zremrangebyrank',KEYS[18],0,-97)
+      redis.call('expire',KEYS[18],2592000)
+      for _, hash in ipairs(plan.hashes) do redis.call('zadd', KEYS[14], now, hash) end
+      redis.call('zremrangebyrank', KEYS[14], 0, -129)
+      redis.call('expire', KEYS[14], 2592000)
+      if plan.dream then
+        redis.call('set', KEYS[15], redis.call('get',KEYS[11]), 'EX', 604800)
+        local count = redis.call('incrby',KEYS[20],delta)
+        redis.call('expire',KEYS[20],604800)
+        if plan.idle and count >= (plan.review and plan.review.threshold or 1) then
+          redis.call('zadd', KEYS[16], now+pause, ARGV[7])
+        end
+        if plan.review and plan.review.periodHours then
+          redis.call('zadd',KEYS[21],'NX',now+3600000*plan.review.periodHours,ARGV[7])
+          redis.call('expire',KEYS[15],2592000)
+        end
+      end
+    elseif plan.idle and redis.call('zscore', KEYS[16], ARGV[7]) then
+      redis.call('zadd', KEYS[16], now+pause, ARGV[7])
+    end
+  end
+  local waiting=redis.call('get',KEYS[22])
+  local rev=redis.call('get',KEYS[15])
+  if waiting and rev and redis.call('llen',KEYS[2]) == tonumber(ARGV[3]) and redis.call('zcard',KEYS[7])<=1 then
+    redis.call('set',KEYS[23],rev,'EX',3600)
+    if waiting=='1' then redis.call('set',KEYS[24],rev,'EX',3600) end
+    redis.call('del',KEYS[22])
+    redis.call('zadd',KEYS[16],ARGV[5],ARGV[7])
+  end
   redis.call('del', KEYS[3], KEYS[5])
   redis.call('set', KEYS[4], ARGV[4], 'EX', 86400)
   redis.call('ltrim', KEYS[2], ARGV[3], -1)
@@ -188,17 +250,47 @@ export function topicQueue(redis: Pick<Redis, "eval">, prefix: string, processor
         const main = incoming.slice(0, batch.count).every(t => t.scopeType === "main");
         const style = main ? mergeReplyStyle(data[3], batch.decision.styleChanges) : undefined;
         const touched = api.reconcile ? batch.decision.groups.map(g => g.id) : [];
-        const changed = style !== undefined || !!batch.decision.facts?.length || batch.decision.groups.some(g => g.facts.length);
+        const review = organizer?.config.review;
+        // No parallel bank for current facts. Only opt-in technical receipts or legacy retries.
+        const proposed=review && (review.actionProposals || batch.decision.learning?.length)
+          ? signals(incoming.slice(0,batch.count),batch.decision) : [];
+        const receipts=proposed.filter(r=>!projection(r)?.direct && review?.actionProposals);
+        if (receipts.length && organizer) await saveSignals(organizer.config, partition, receipts);
+        // Version fences contain no learned value. Missing, withdrawn or late rows cannot restore an old value.
+        const heads=(batch.decision.facts??[]).flatMap(f=>{
+          const facet=parseFacet(f.facet);
+          return facet && facet.kind!=="choice" && facet.kind!=="attribute" ?
+            [{key:address(facet),at:Date.parse(f.source.timestamp),hash:digest([f.source.id,f.facet])}]:[];
+        });
+        const withdrawals: Record<string, number> = {};
+        if (review) for (const turn of incoming.slice(0, batch.count)) {
+          if(turn.scopeType!=="main" || batch.decision.facts?.some(f=>f.source.id===turn.id && f.facet)) continue;
+          for (const slot of revoked(turn.user))
+            withdrawals[slot] = Math.max(withdrawals[slot] ?? 0, Date.parse(turn.timestamp));
+        }
+        const reconsider = affectedScopes(receipts, withdrawals);
+        const changed = !!reconsider.length || !!receipts.length || style !== undefined || !!batch.decision.facts?.length || batch.decision.groups.some(g => g.facts.length);
         const jobs = organizer && queue !== partition
           ? pageJobs(incoming.slice(0, batch.count), batch.decision) : [];
         if (jobs.length && changed && organizer?.suggestions) {
           const revision = String(Number(await redis.eval("return redis.call('get',KEYS[1])", 1, bank + ":revision") ?? "0") + 1);
           for (const job of jobs) if (!job.goal && !job.deferred) job.discoverAt = revision;
         }
-        const left = await redis.eval(finish, keys.length + 5, ...keys, checks, bank + ":dirty", bank + ":revision",
-          bank + ":pages", root + "pages:due",
+        const hashes = organizer?.suggestions && queue !== partition
+          ? admissions(incoming.slice(0, batch.count), batch.decision) : [];
+        // Ineligible changes could supersede previous claims. Drop the
+        // working set instead of reclassifying protected material.
+        const plan = organizer?.suggestions ? JSON.stringify({ hashes, heads, review, withdrawals, reconsider, receipts:
+          receipts.map(r => signalHash({ ...r, text: r.content })), dream: !!organizer.dream,
+          idle: organizer.idle, reset: hashes.length !== (batch.decision.facts?.length ?? 0) ||
+            !!batch.decision.restricted?.length || !!batch.decision.groups.length }) : "";
+        const left = await redis.eval(finish, keys.length + 19, ...keys, checks, bank + ":dirty", bank + ":revision",
+          bank + ":pages", root + "pages:due", bank + ":admitted", bank + ":dream:ready",
+          root + "dream:due", bank + ":suggestions", bank + ":signals", bank + ":learning",
+          bank + ":dream:count", root + "dream:period", bank + ":dream:waiting", bank + ":dream:ask", bank + ":dream:deep",
+          bank + ":withdrawals", bank + ":learning:floor", bank + ":heads",
           owner, queue, batch.count, JSON.stringify(batch.next), Date.now(), style ?? "", partition, changed ? 1 : 0,
-          jobs.length ? JSON.stringify(jobs.map(j => JSON.stringify(j))) : "", ...touched) as number;
+          jobs.length ? JSON.stringify(jobs.map(j => JSON.stringify(j))) : "", plan, ...touched) as number;
         if (left < 0) throw new Error("Topic lease lost");
         onDecision?.(partition, batch.decision);
         if (!left) {
@@ -273,6 +365,7 @@ export function topicQueue(redis: Pick<Redis, "eval">, prefix: string, processor
   }
 
   const writes = new Map<string, Promise<void>>();
+  let dreaming: Promise<void> | undefined;
   let organizing: Promise<void> | undefined;
   let checking: Promise<void> | undefined;
   async function flush(partition: string) {
@@ -314,6 +407,7 @@ export function topicQueue(redis: Pick<Redis, "eval">, prefix: string, processor
       const timer = setInterval(() => {
         polling ??= Promise.all([tick(legacyDue, run), tick(due, run), recover?.()]).then(() => {})
           .catch(() => console.warn("memory_topic_poll_failed")).finally(() => { polling = undefined; });
+        if (organizer?.dream) dreaming ??= organizer.dream().catch(reportError).finally(() => { dreaming = undefined; });
         if (organizer) organizing ??= Promise.all([
           organizer.recover(), tick(root + "pages:due", organizer.step),
         ]).then(() => {}).catch(reportError).finally(() => { organizing = undefined; });
@@ -323,7 +417,7 @@ export function topicQueue(redis: Pick<Redis, "eval">, prefix: string, processor
     },
     flush,
     async drain() {
-      await Promise.all([polling, checking, organizing, ...writes.values()]);
+      await Promise.all([polling, checking, organizing, dreaming, ...writes.values()]);
       await Promise.all([...new Set([...pending].map(bankOf))].map(flush));
       await Promise.all(active.values());
     },

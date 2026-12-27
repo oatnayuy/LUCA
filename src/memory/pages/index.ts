@@ -1,3 +1,5 @@
+import { visiblePages } from "./ownership";
+import type { DreamMode } from "./dream";
 import { pageControls } from "./controls";
 import { blocked, hiddenPages, deniedDocuments } from "../barrier";
 import type { Database } from "../../db";
@@ -13,7 +15,7 @@ export { folders } from "./catalog";
 export type { Folder, PageRef } from "./catalog";
 
 type Options = {
-  db?: Database; prefix: string; baseURL: string; apiKey?: string; redis: Pick<Redis, "eval" | "get">;
+  dreaming?: DreamMode; db?: Database; prefix: string; baseURL: string; apiKey?: string; redis: Pick<Redis, "eval" | "get">;
 };
 function deadline(ms: number, signal?: AbortSignal) {
   const timer = AbortSignal.timeout(ms);
@@ -42,7 +44,7 @@ export async function locked<T>(redis: Options["redis"], key: string, request: R
   }
 }
 
-export function createMemoryPages({ db, prefix, baseURL, apiKey, redis }: Options) {
+export function createMemoryPages({ dreaming = "off", db, prefix, baseURL, apiKey, redis }: Options) {
   return (session: MemorySession) => {
     const bank = memoryKey(prefix, session);
     const connect = (signal: AbortSignal) => connection(baseURL, apiKey, bank, signal);
@@ -52,14 +54,16 @@ export function createMemoryPages({ db, prefix, baseURL, apiKey, redis }: Option
     }
 
     return {
-      controls: db ? (signal: AbortSignal) => pageControls(db, redis, prefix, bank, session.id, connect(signal)) : undefined,
+      controls: db ? (signal: AbortSignal) => pageControls(db, redis, prefix, bank, session.id, connect(signal), dreaming) : undefined,
       async initialize(signal?: AbortSignal) {
         await change(async request => initialize(request, await directory(request)), signal);
       },
       async list(signal?: AbortSignal) {
-        const { pages } = await directory(connect(deadline(2500, signal)), true);
-        const hidden = db && await hiddenPages(db, bank);
-        return pages.filter(p => !hidden?.has(p.pageId)).map(ref);
+        const request = connect(deadline(2500, signal));
+        const { pages } = await directory(request, true);
+        if (!db) return pages.map(ref);
+        return (await visiblePages(redis, prefix + ":topics:" + bank, pages, await hiddenPages(db, bank),
+          { db, prefix, bank }, request)).map(ref);
       },
       async read(pageId: string, signal?: AbortSignal) {
         const timeout = deadline(4500, signal);
@@ -67,7 +71,8 @@ export function createMemoryPages({ db, prefix, baseURL, apiKey, redis }: Option
         const root = prefix + ":topics:" + bank;
         const revision = await untilAborted(redis.get(root + ":revision"), timeout).catch(() => undefined);
         const page = (await directory(request)).pages.find(p => p.pageId === pageId);
-        if (!page || (db && (await hiddenPages(db, bank)).has(pageId))) return { status: "not_found" } as const;
+        if (!page || (db && !(await visiblePages(redis, root, [page], await hiddenPages(db, bank),
+          { db, prefix, bank }, request)).length)) return { status: "not_found" } as const;
         const result = await evidence(request, bank, page, async (digest, progress) => {
           if (revision === undefined) return false;
           const key = reviewKey(prefix, bank, pageId);

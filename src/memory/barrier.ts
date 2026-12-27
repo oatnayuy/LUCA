@@ -47,6 +47,10 @@ export async function deniedDocuments(db: Store, bank: string) {
     if (edit?.unit && (job.state === "verified" || job.state === "partial"))
       fence.successors.set(document, { unit: edit.unit, hash: edit.hash });
   }
+  for(const job of jobs)for(const doc of job.targets[0]?.superseded??[]) {
+    fence.add(doc);
+    fence.successors.delete(doc);
+  }
   return fence;
 }
 
@@ -135,6 +139,13 @@ export async function quarantine(tx: DbTransaction, user: string, ids: string[],
     .where(eq(sessions.userId, user));
   await tx.execute(sql`update discovery_turns set care_allowed = false, processed_at = now()
     where message_id in ${ids}`);
+  // Remove the old authorization quote for the affected source only. The
+  // independently requested reminder, time, revision and body remain intact.
+  await tx.execute(sql`update follow_ups set evidence = null where source = 'user'
+    and session_id in (select id from sessions where user_id = ${user})
+    and exists (select 1 from messages m where m.id in ${ids} and m.session_id = follow_ups.session_id
+      and (split_part(follow_ups.key, ':', 2) = m.id::text or
+        (length(evidence) > 0 and strpos(m.content, evidence) > 0)))`);
   await tx.execute(sql`update follow_ups set state = 'closed', revision = revision + 1,
     objective = '', evidence = null, matter = null
     where source = 'discovered' and session_id in (select id from sessions where user_id = ${user})

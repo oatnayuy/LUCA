@@ -15,8 +15,13 @@ test("the GPT stack keeps SiliconFlow vectors and legacy Doubao vectors in separ
   expect(environment.HINDSIGHT_API_EMBEDDINGS_OPENAI_MODEL).toBe("Qwen/Qwen3-Embedding-0.6B");
   expect(environment.HINDSIGHT_API_EMBEDDINGS_OPENAI_DIMENSIONS).toBe("1024");
   expect(environment.HINDSIGHT_API_RERANKER_PROVIDER).toBe("siliconflow");
-  expect(volumes).toEqual(["qwen3_06b_1024:/home/hindsight/.pg0"]);
-  expect(previous.services.hindsight.volumes).toEqual(["data:/home/hindsight/.pg0"]);
+  const review = "./infra/luca_review.py:/app/api/luca_review.py:ro";
+  for (const instance of [stack, previous]) {
+    expect(instance.services.hindsight.environment.HINDSIGHT_API_HTTP_EXTENSION).toBe("luca_review:LucaReview");
+    expect(instance.services.hindsight.environment.HINDSIGHT_API_LLM_TRACE_ENABLED).toBe("false");
+  }
+  expect(volumes).toEqual([review, "qwen3_06b_1024:/home/hindsight/.pg0"]);
+  expect(previous.services.hindsight.volumes).toEqual([review, "data:/home/hindsight/.pg0"]);
   expect(stack.secrets.openai_key.environment).toBe("OPENAI_API_KEY");
   expect(stack.secrets.siliconflow_key.file).toContain("SILICONFLOW_API_KEY_FILE");
 });

@@ -1,7 +1,7 @@
 import type { Maintenance } from "./dreaming/types";
 import type { Topic, Turn } from "./topics";
 
-export type FactWrite = { source: Pick<Turn, "id" | "sessionId" | "timestamp">; text: string; entities: string[] };
+export type FactWrite = { facet?:string; reviewed?: boolean; source: Pick<Turn, "id" | "sessionId" | "timestamp">; text: string; entities: string[] };
 export type TopicWrite = Topic & { facts: FactWrite[] };
 export type Evidence = {
   text: string; line: string; topicIds: string[];

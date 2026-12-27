@@ -27,9 +27,12 @@ services:
     ports:
       - "127.0.0.1:18888:8888"
     volumes:
+      - ./infra/luca_review.py:/app/api/luca_review.py:ro
       # The old Doubao vectors have the same width but a different vector space.
       - qwen3_06b_1024:/home/hindsight/.pg0
     environment:
+      HINDSIGHT_API_HTTP_EXTENSION: luca_review:LucaReview
+      HINDSIGHT_API_LLM_TRACE_ENABLED: "false"
       HINDSIGHT_API_LLM_PROVIDER: openai
       HINDSIGHT_API_LLM_OUTPUT_LANGUAGE: Chinese
       HINDSIGHT_API_LLM_MAX_RETRIES: "1"

@@ -44,6 +44,8 @@ const inference = z.object({
   PROACTIVE_CONFIG: z.string().optional(),
   WECHAT_APP_ID: optionalSecret,
   WECHAT_APP_SECRET: optionalSecret,
+  DREAMING_V1: z.string().optional(),
+  PAGE_DREAMING: z.enum(["off", "on-demand", "idle"]).optional(),
   DREAMING_CONFIG: z.string().optional(),
   HINDSIGHT_API_KEY: optionalSecret,
   CONTEXT_THRESHOLD_TOKENS: integer(1000, 2_000_000).default(80_000),

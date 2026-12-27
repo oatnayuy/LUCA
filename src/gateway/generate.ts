@@ -1,3 +1,5 @@
+import { commandPattern } from "../memory/review/runtime";
+import { observation as actionReceipt, type Event } from "../memory/review/signals";
 import { tool } from "ai";
 import { z } from "zod";
 import { barrier, maskReply } from "../memory/barrier";
@@ -186,7 +188,7 @@ export function createGenerator(options: {
         if (rows.length) {
           const insert = tx.insert(messages).values(rows);
           const care = options.proactive?.discovery?.mode === "care";
-          if (!forgetting && session && options.proactive && discoverable(options.proactive, session) && !job.recovering &&
+          if (!reviewControl && !forgetting && session && options.proactive && discoverable(options.proactive, session) && !job.recovering &&
               (!care || (session.scopeType === "main" && user.seq >
                 ((await preference(tx, options.prefix, session.id))?.through ?? user.seq))) &&
               !outputBlocked && (typeof reply !== "string" || (job.signal.aborted && emitted.length > 0))) {
@@ -199,7 +201,7 @@ export function createGenerator(options: {
           } else await insert;
         }
         await tx.update(sessions).set({ updatedAt: new Date(), lastEstimatedTokens: estimatedTokens }).where(condition);
-        if (forgetting) await maskReply(tx, current.id, job.id);
+        if (forgetting || reviewControl || (memory.review && pageTurn?.displayed)) await maskReply(tx, current.id, job.id);
         if (!forgetting && pageTurn?.goal && rows.some(r => r.role === "assistant" && !r.toolCalls && r.status === "done") &&
             !sideEvidence && !job.recovering && !outputBlocked && typeof reply !== "string") {
           if (originalUserText(user.content ?? "") !== job.text) throw new Error("Memory source mismatch");
@@ -220,6 +222,9 @@ export function createGenerator(options: {
     let outputBlocked = false;
     let explicit = false;
     let registered = false;
+    let reviewControl = false;
+    let receipt: Event | undefined;
+    let previous: string | undefined;
     let forgetting = false;
     let deletionReply: string | undefined;
     let epoch: bigint | undefined;
@@ -232,6 +237,11 @@ export function createGenerator(options: {
       [session] = await db.select().from(sessions).where(condition);
       if (!session) throw new Error("Missing session");
       epoch = await generationEpoch(session);
+      // Drain committed evidence before using a possibly stale warm snapshot.
+      if(memory.review && !job.recovering) {
+        await untilAborted(memory.flush(session),AbortSignal.any([job.signal,AbortSignal.timeout(12000)])).catch(()=>undefined);
+        bootstraps.delete(session.id);
+      }
       const beforeSnapshot = session.frozenMemorySnapshot;
       // A speculative bootstrap may have started before a cross-room deletion.
       if (epoch !== undefined) bootstraps.delete(session.id);
@@ -273,11 +283,22 @@ export function createGenerator(options: {
         job.signal.throwIfAborted();
         return run(tx);
       });
+      if (memory.review && !sideEvidence && commandPattern.test(job.text)) {
+        reviewControl = true;
+        await job.assertOwner();
+        const reply = await memory.review.command(session, job.text, job.signal);
+        if (!await options.guardrails.output(reply, "", userId) || await generationEpoch(session) !== epoch)
+          throw new Error("Review no longer available");
+        await job.delta(reply);
+        await storeReply([{ sessionId, role: "assistant", content: "[Review control]", status: "done" }], estimatedTokens);
+        return status = "done";
+      }
       if (options.memoryPages) {
         const pages = options.memoryPages(session);
         const [prior] = pages.controls ? await db.select({ id: messages.id }).from(messages)
           .where(and(eq(messages.sessionId, session.id), eq(messages.role, "user")))
           .orderBy(desc(messages.seq)).limit(1).offset(1) : [];
+        previous = prior?.id;
         pageTurn = memoryPageTurn(pages, { gate: options.models.gate, text: job.text, previous: prior?.id, signal: job.signal });
       }
       const owner = session;
@@ -318,6 +339,12 @@ export function createGenerator(options: {
       const buildContext = async (current: Session) => {
         const view = style === undefined ? current : { ...current, frozenMemorySnapshot: style };
         const context = await assemble(db, view, tools, options.dispatch.types);
+        if (memory.review) {
+          const signal = AbortSignal.any([job.signal, AbortSignal.timeout(4500)]);
+          const hints = await untilAborted(memory.review.prompt(current, job.text, signal), signal).catch(() => "");
+          context.instructions[0].content += hints;
+          context.estimatedTokens += estimateTokens(hints);
+        }
         if (preview) context.instructions[0].content +=
           " A pending deletion request concerns " + preview.count + " records. For explicit confirmation use forget_memory.";
         if (style) {
@@ -401,6 +428,7 @@ export function createGenerator(options: {
           });
           persistedRows += stepRows.length;
         });
+      if (memory.review?.actionProposals && !sideEvidence && !forgetting) receipt = actionReceipt(rows, job.text, previous);
       const reply = rows.slice(persistedRows);
       if (!reply.length) throw new Error("Model returned an empty reply");
       job.signal.throwIfAborted();
@@ -425,7 +453,7 @@ export function createGenerator(options: {
       status = job.signal.aborted || outputBlocked ? "interrupted" : "failed";
       return status;
     } finally {
-      if (!forgetting && !pageTurn?.displayed && storedInput && session && !job.recovering && !outputBlocked &&
+      if (!reviewControl && !forgetting && !pageTurn?.displayed && storedInput && session && !job.recovering && !outputBlocked &&
           (status === "done" || (status === "interrupted" && emitted.length > 0))) {
         const { id, userId, scopeType } = session;
         const scope = { id, userId, scopeType };
@@ -435,7 +463,7 @@ export function createGenerator(options: {
         const goal = registered && !noPage ? pageTurn?.goal : undefined;
         memory.ingestTurnAsync(scope, job.text, sideEvidence ? "" : emitted, {
           messageId: job.id, explicit: !!goal || (!noPage && explicit), ...(goal && { goal, control: !!pageTurn?.command }),
-          ...(noPage && { noPage: true }), timestamp: inputTimestamp, ...(priorReply !== undefined && { priorReply }),
+          ...(!noPage && previous && memory.review?.actionProposals && {previous}), ...(!noPage && receipt && { observation: receipt }), ...(noPage && { noPage: true }), timestamp: inputTimestamp, ...(priorReply !== undefined && { priorReply }),
         });
       }
       observation.update({ metadata: { ...metadata, status, estimatedTokens, recovered: job.recovering } });

@@ -1,3 +1,5 @@
+import { blocked, deniedDocuments } from "../barrier";
+import { owned, type Account, type Fact } from "./admission";
 import { z } from "zod";
 import { citations, fingerprint, validate, type coverage } from "./evidence";
 import type Redis from "ioredis";
@@ -27,6 +29,47 @@ export async function rememberGeneration(redis: Store, root: string, request: Re
 export async function editable(redis: Store, root: string, request: Request, page: Page) {
   const saved = await redis.get(managedKey(root, page.pageId));
   return !!saved && !saved.startsWith("locked:") && saved === await version(request, page);
+}
+
+export const sourceKey = (root: string, id: string) => root + ":basis:" + id;
+export const pageBasis = (facts: Fact[]) => JSON.stringify(facts.map(f => ({ id: f.id,
+  hash: digest([f.document_id, f.metadata.message_id, f.metadata.session_id, f.text]) })));
+
+// Keep the originating references beyond the short-lived discovery window.
+// Read back only the explicitly cited IDs, including when listing titles.
+export async function visiblePages(redis: Store, root: string, pages: Page[], hidden: Set<string>,
+  account: Account, request: Request) {
+  const sources = new Map<string, { id: string; hash: string }[]>();
+  await Promise.all(pages.map(async p => {
+    if (await redis.get(root + ":withdrawn:" + p.pageId)) hidden.add(p.pageId);
+    const raw = await redis.get(sourceKey(root, p.pageId));
+    if (raw) sources.set(p.pageId, JSON.parse(raw));
+  }));
+  if (sources.size) {
+    const denied = await deniedDocuments(account.db, account.bank);
+    const ids = [...new Set([...sources.values()].flat().map(l => l.id))];
+    const valid = new Set<string>();
+    for (let i = 0; i < ids.length; i += 96) {
+      const result = await validate(request, [], ids.slice(i, i + 96));
+      const rows = await owned(account, [...result.verified.values()]);
+      for (const row of rows) if (!blocked(denied, row.document_id, row.id, row.text))
+        valid.add(pageBasis([row]));
+    }
+    for (const [id, links] of sources)
+      if (!links.length || !links.every(l => valid.has(JSON.stringify([l])))) hidden.add(id);
+  }
+  return pages.filter(p => !hidden.has(p.pageId));
+}
+
+export async function withdraw(redis: Store, root: string, request: Request, page: Page) {
+  const stamp = await version(request, page);
+  return redis.eval(`
+    if redis.call('exists',KEYS[1],KEYS[2])>0 or redis.call('get',KEYS[3])~=ARGV[1] then return 0 end
+    redis.call('set',KEYS[3],'locked:'..ARGV[1])
+    redis.call('set',KEYS[4],1)
+    redis.call('del',KEYS[5])
+    return 1`, 5, root + ":lock", root + ":pages", managedKey(root, page.pageId),
+    root + ":withdrawn:" + page.pageId, root + ":suggestions", stamp);
 }
 
 export async function setLocked(redis: Store, root: string, request: Request, page: Page, lock: boolean) {

@@ -178,6 +178,7 @@ export const memoryVisible = sql`not exists (select 1 from memory_masks where me
 
 export type ErasureTarget = { document: string; unit: string; message: string; digest: string; style?: string[];
   previewHash?: string;
+  superseded?: string[];
   withheldTitles?: string[];
   // Persist offsets and a fingerprint only. The original chat is never rewritten.
   refresh?: { page: string; model: string; operation: string }[];
